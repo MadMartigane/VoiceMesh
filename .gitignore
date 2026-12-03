@@ -1,0 +1,24 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Node tooling
+node_modules/
+.pnpm-store/
+
+# Build output (Trunk)
+dist/
+
+# Environment
+.env
+.env.*
+
+# Editor and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Repository-local toolchain (scripts/bootstrap.sh)
+.tools/
