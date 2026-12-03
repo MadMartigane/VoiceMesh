@@ -15,9 +15,10 @@ use crate::llm;
 use crate::mic::{self, Mic};
 use crate::scribe::{CommitStrategy, ScribeEvent, ScribeSession};
 use crate::settings;
-use crate::timer::Timeout;
+use crate::timer::{self, Timeout};
 use crate::token::{self, TokenError};
 use crate::tts::{Player, Speaker};
+use crate::turn::{EndReason, FRAME_SAMPLES, TurnAction, TurnDetector, TurnModels, TurnParams};
 
 /// Level (RMS, 0.0 to 1.0) above which a 100 ms chunk counts as speech for the chrono.
 const VOICE_LEVEL: f32 = 0.02;
@@ -30,6 +31,44 @@ const CHUNK_SAMPLES: usize = 1_600;
 
 /// How long Stop waits for the `committed_transcript` of the last segment.
 const STOP_TIMEOUT_MS: u32 = 3_000;
+
+/// Who decides the end of a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnMode {
+    /// Local VAD (Silero) and Pipecat Smart Turn v3; Scribe commits manually.
+    Local,
+    /// Scribe's server VAD (milestone 1, the fallback).
+    Scribe,
+}
+
+impl TurnMode {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Scribe => "scribe",
+        }
+    }
+
+    fn from_id(id: &str) -> Self {
+        if id == "scribe" {
+            Self::Scribe
+        } else {
+            Self::Local
+        }
+    }
+}
+
+/// Where the local turn-taking models stand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelsStatus {
+    NotLoaded,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// The loaded models, shared by the sessions.
+type SharedModels = Rc<RefCell<Option<Rc<RefCell<TurnModels>>>>>;
 
 /// Where the connection stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +124,10 @@ struct UiState {
     llm_engine: RwSignal<Option<String>>,
     voice_language: RwSignal<String>,
     voice: RwSignal<Option<String>>,
+    turn_mode: RwSignal<TurnMode>,
+    models_status: RwSignal<ModelsStatus>,
+    /// The end-of-turn mode of the running session, and the last Smart Turn result.
+    turn_info: RwSignal<String>,
     api_key: RwSignal<String>,
     notice: RwSignal<Option<Notice>>,
     testing: RwSignal<bool>,
@@ -104,6 +147,11 @@ impl UiState {
             llm_engine: RwSignal::new(None),
             voice_language: RwSignal::new(settings::PREFERRED_LANGUAGE.to_owned()),
             voice: RwSignal::new(None),
+            turn_mode: RwSignal::new(TurnMode::from_id(
+                &settings::load(settings::TURN_MODE_KEY).unwrap_or_default(),
+            )),
+            models_status: RwSignal::new(ModelsStatus::NotLoaded),
+            turn_info: RwSignal::new(String::new()),
             api_key: RwSignal::new(settings::load_api_key()),
             notice: RwSignal::new(None),
             testing: RwSignal::new(false),
@@ -201,6 +249,16 @@ struct Session {
     voiced: Cell<bool>,
     /// The delay of Stop, while it waits for the last `committed_transcript`.
     stop_timeout: RefCell<Option<Timeout>>,
+    /// The local turn-taking, when this session uses it.
+    local_turn: RefCell<Option<LocalTurn>>,
+}
+
+/// The local turn-taking of a session.
+struct LocalTurn {
+    models: Rc<RefCell<TurnModels>>,
+    detector: TurnDetector,
+    /// Samples waiting for a full VAD frame.
+    frame: Vec<f32>,
 }
 
 impl Session {
@@ -217,6 +275,7 @@ impl Session {
             uncommitted: Cell::new(false),
             voiced: Cell::new(false),
             stop_timeout: RefCell::new(None),
+            local_turn: RefCell::new(None),
         })
     }
 
@@ -292,19 +351,119 @@ fn now_ms() -> f64 {
         .map_or(0.0, |performance| performance.now())
 }
 
-/// Handles 16 kHz samples from the microphone: groups them into 100 ms chunks.
-fn on_samples(state: UiState, session: &Session, samples: &[f32]) {
-    let mut pending = session.pending.borrow_mut();
-    pending.extend_from_slice(samples);
-    while pending.len() >= CHUNK_SAMPLES {
-        let chunk: Vec<f32> = pending.drain(..CHUNK_SAMPLES).collect();
-        let level = mic::rms_level(&chunk);
-        state.level.set(level.min(1.0));
-        if level > VOICE_LEVEL {
-            session.last_voice_ms.set(Some(now_ms()));
-            session.voiced.set(true);
+/// Handles 16 kHz samples from the microphone: groups them into 100 ms chunks
+/// for Scribe, and feeds the local turn-taking.
+fn on_samples(state: UiState, session: &Rc<Session>, samples: &[f32]) {
+    {
+        let mut pending = session.pending.borrow_mut();
+        pending.extend_from_slice(samples);
+        while pending.len() >= CHUNK_SAMPLES {
+            let chunk: Vec<f32> = pending.drain(..CHUNK_SAMPLES).collect();
+            let level = mic::rms_level(&chunk);
+            state.level.set(level.min(1.0));
+            if level > VOICE_LEVEL {
+                session.last_voice_ms.set(Some(now_ms()));
+                session.voiced.set(true);
+            }
+            session.push_audio(mic::to_pcm16(&chunk));
         }
-        session.push_audio(mic::to_pcm16(&chunk));
+    }
+    let actions = run_local_turn(state, session, samples);
+    for action in actions {
+        on_turn_action(state, session, action);
+    }
+}
+
+/// Runs the VAD on every full frame; returns what the detector asks for.
+fn run_local_turn(state: UiState, session: &Session, samples: &[f32]) -> Vec<TurnAction> {
+    let mut local = session.local_turn.borrow_mut();
+    let Some(local) = local.as_mut() else {
+        return Vec::new();
+    };
+    local.frame.extend_from_slice(samples);
+    let mut actions = Vec::new();
+    while local.frame.len() >= FRAME_SAMPLES {
+        let frame: Vec<f32> = local.frame.drain(..FRAME_SAMPLES).collect();
+        let probability = match local.models.borrow_mut().vad.probability(&frame) {
+            Ok(probability) => probability,
+            Err(error) => {
+                state
+                    .turn_info
+                    .set(format!("VAD local en erreur : {error}"));
+                0.0
+            }
+        };
+        if let Some(action) = local.detector.push(&frame, probability) {
+            actions.push(action);
+        }
+    }
+    actions
+}
+
+/// Acts on the local turn-taking: barge-in, Smart Turn, commit.
+fn on_turn_action(state: UiState, session: &Rc<Session>, action: TurnAction) {
+    match action {
+        TurnAction::SpeechStarted => {
+            // Barge-in: the user speaks during a reply.
+            if session.conversation.is_busy() {
+                session.conversation.interrupt();
+            }
+        }
+        TurnAction::CheckTurn => {
+            let session = Rc::clone(session);
+            // Out of the audio callback; Smart Turn runs on the main thread.
+            spawn_local(async move { check_turn(state, &session) });
+        }
+        TurnAction::EndTurn(reason) => {
+            if reason == EndReason::Silence {
+                state.turn_info.set(
+                    "Fin de tour : silence prolongé (Smart Turn disait « pas fini »).".to_owned(),
+                );
+            }
+            if session.active.get() && state.status.get_untracked() != Status::Stopping {
+                session.commit_pending();
+            }
+        }
+    }
+}
+
+/// Runs Smart Turn on the audio of the turn and hands the answer to the detector.
+fn check_turn(state: UiState, session: &Rc<Session>) {
+    let follow_up = {
+        let mut local = session.local_turn.borrow_mut();
+        let Some(local) = local.as_mut() else {
+            return;
+        };
+        let started = now_ms();
+        let result = local
+            .models
+            .borrow()
+            .smart_turn
+            .probability(local.detector.turn_audio());
+        let elapsed = elapsed_ms(started, now_ms());
+        match result {
+            Ok(probability) => {
+                let verdict = if probability >= TurnParams::default().complete_threshold {
+                    "fini"
+                } else {
+                    "pas fini"
+                };
+                state.turn_info.set(format!(
+                    "Smart Turn : {verdict} (probabilité {probability:.2}, calcul {elapsed} ms)."
+                ));
+                local.detector.smart_turn_result(probability)
+            }
+            Err(error) => {
+                state
+                    .turn_info
+                    .set(format!("Smart Turn en erreur : {error}"));
+                // Without an answer the turn ends on the long silence.
+                local.detector.smart_turn_result(0.0)
+            }
+        }
+    };
+    if let Some(action) = follow_up {
+        on_turn_action(state, session, action);
     }
 }
 
@@ -415,12 +574,17 @@ async fn start_session(state: UiState, session: Rc<Session>) {
     };
 
     state.status.set(Status::Connecting);
+    let strategy = if session.local_turn.borrow().is_some() {
+        CommitStrategy::Manual
+    } else {
+        CommitStrategy::Vad
+    };
     let model_id = state
         .scribe_model
         .get_untracked()
         .unwrap_or_else(|| settings::FALLBACK_SCRIBE_MODEL.to_owned());
     let weak = Rc::downgrade(&session);
-    match ScribeSession::connect(&token, &model_id, CommitStrategy::Vad, move |event| {
+    match ScribeSession::connect(&token, &model_id, strategy, move |event| {
         if let Some(session) = weak.upgrade() {
             on_scribe_event(state, &session, event);
         }
@@ -440,6 +604,9 @@ fn fail(state: UiState, session: &Session, reason: String) {
 /// uncommitted text, or before the session is ready, it closes at once.
 fn stop_session(state: UiState, session: &Rc<Session>) {
     session.stop_mic();
+    if let Some(local) = session.local_turn.borrow_mut().as_mut() {
+        local.detector.reset();
+    }
     state.level.set(0.0);
     let needs_commit = session.uncommitted.get() || session.voiced.get();
     if !needs_commit || !session.commit_pending() {
@@ -486,6 +653,59 @@ async fn test_key(state: UiState) {
     };
     state.notice.set(Some(notice));
     state.testing.set(false);
+}
+
+/// Downloads a model file next to the page. Trunk's dev server answers a
+/// missing file with `index.html`, so an HTML answer counts as missing.
+async fn fetch_model(url: &str) -> Result<Vec<u8>, String> {
+    let missing = || format!("{url} introuvable : lance `just models`");
+    let response = gloo_net::http::Request::get(url)
+        .send()
+        .await
+        .map_err(|error| format!("{url} : {error}"))?;
+    let html = response
+        .headers()
+        .get("content-type")
+        .is_some_and(|value| value.contains("text/html"));
+    if !response.ok() || html {
+        return Err(missing());
+    }
+    response
+        .binary()
+        .await
+        .map_err(|error| format!("{url} : {error}"))
+}
+
+/// Loads Silero VAD and Smart Turn once (a few seconds: download, then
+/// optimisation of the graphs by tract).
+async fn load_models(state: UiState, shared: SharedModels) {
+    if matches!(
+        state.models_status.get_untracked(),
+        ModelsStatus::Loading | ModelsStatus::Ready
+    ) {
+        return;
+    }
+    state.models_status.set(ModelsStatus::Loading);
+    let (vad_url, smart_turn_url) = state
+        .config
+        .with_untracked(|config| (config.vad_model.clone(), config.smart_turn_model.clone()));
+    let vad = fetch_model(&vad_url).await;
+    let smart_turn = fetch_model(&smart_turn_url).await;
+    let status = match (vad, smart_turn) {
+        (Ok(vad), Ok(smart_turn)) => {
+            // Let the page show "loading" before the heavy, blocking work.
+            timer::sleep(20).await;
+            match TurnModels::load(&vad, &smart_turn) {
+                Ok(models) => {
+                    *shared.borrow_mut() = Some(Rc::new(RefCell::new(models)));
+                    ModelsStatus::Ready
+                }
+                Err(error) => ModelsStatus::Failed(error),
+            }
+        }
+        (Err(error), _) | (_, Err(error)) => ModelsStatus::Failed(error),
+    };
+    state.models_status.set(status);
 }
 
 /// Creates the TTS speaker on the first Start (a user gesture), or resumes it.
@@ -541,8 +761,10 @@ pub fn App() -> impl IntoView {
     let state = UiState::new();
     let current: Rc<RefCell<Option<Rc<Session>>>> = Rc::default();
     let conversation = Conversation::new(state.conversation);
+    let models: SharedModels = Rc::default();
     {
         let conversation = Rc::clone(&conversation);
+        let models = Rc::clone(&models);
         spawn_local(async move {
             let (config, source) = config::load().await;
             if let Some(speaker) = conversation.speaker() {
@@ -551,6 +773,9 @@ pub fn App() -> impl IntoView {
             state.apply_config(config, source);
             if let Some(speaker) = conversation.speaker() {
                 speaker.set_voice(state.voice.get_untracked());
+            }
+            if state.turn_mode.get_untracked() == TurnMode::Local {
+                load_models(state, models).await;
             }
         });
     }
@@ -568,6 +793,7 @@ pub fn App() -> impl IntoView {
 
     let start_current = Rc::clone(&current);
     let start_conversation = Rc::clone(&conversation);
+    let start_models = Rc::clone(&models);
     let on_start = move |_| {
         if state.status.get_untracked().is_active() {
             return;
@@ -577,6 +803,28 @@ pub fn App() -> impl IntoView {
         ensure_speaker(state, &start_conversation);
         start_conversation.reset();
         let session = Session::new(Rc::clone(&start_conversation));
+        let loaded = start_models.borrow().clone();
+        let info = match (state.turn_mode.get_untracked(), loaded) {
+            (TurnMode::Local, Some(models)) => {
+                *session.local_turn.borrow_mut() = Some(LocalTurn {
+                    models,
+                    detector: TurnDetector::new(TurnParams::default()),
+                    frame: Vec::new(),
+                });
+                "Fin de tour : locale (VAD Silero + Smart Turn v3), Scribe en validation manuelle."
+                    .to_owned()
+            }
+            (TurnMode::Local, None) => format!(
+                "Fin de tour : VAD de Scribe, car les modèles locaux ne sont pas prêts ({}).",
+                match state.models_status.get_untracked() {
+                    ModelsStatus::Failed(error) => error,
+                    ModelsStatus::Loading => "chargement en cours".to_owned(),
+                    _ => "non chargés".to_owned(),
+                }
+            ),
+            (TurnMode::Scribe, _) => "Fin de tour : VAD de Scribe (repli).".to_owned(),
+        };
+        state.turn_info.set(info);
         if let Some(previous) = start_current.borrow_mut().replace(Rc::clone(&session)) {
             previous.shutdown();
         }
@@ -633,6 +881,15 @@ pub fn App() -> impl IntoView {
             speaker.set_voice(Some(id.clone()));
         }
         state.voice.set(Some(id));
+    };
+    let mode_models = Rc::clone(&models);
+    let on_turn_mode = move |event| {
+        let mode = TurnMode::from_id(&event_target_value(&event));
+        settings::save(settings::TURN_MODE_KEY, mode.id());
+        state.turn_mode.set(mode);
+        if mode == TurnMode::Local {
+            spawn_local(load_models(state, Rc::clone(&mode_models)));
+        }
     };
     let key_from_config = move || {
         state
@@ -743,8 +1000,28 @@ pub fn App() -> impl IntoView {
                         }}
                     </select>
                 </label>
+                <label class="select">
+                    "Fin de tour"
+                    <select on:change=on_turn_mode>
+                        {move || {
+                            let items = vec![
+                                (TurnMode::Local.id().to_owned(), "Locale : VAD Silero + Smart Turn v3".to_owned()),
+                                (TurnMode::Scribe.id().to_owned(), "Repli : VAD de Scribe".to_owned()),
+                            ];
+                            options(items, Some(state.turn_mode.get().id().to_owned()))
+                        }}
+                    </select>
+                </label>
                 <p class="hint">
-                    "Le moteur LLM et la voix changent tout de suite (la phrase en cours garde sa voix). Un changement de modèle Scribe s'applique à la session suivante."
+                    {move || match state.models_status.get() {
+                        ModelsStatus::NotLoaded => "Modèles locaux : non chargés.".to_owned(),
+                        ModelsStatus::Loading => "Modèles locaux : chargement (quelques secondes, la page peut se figer)…".to_owned(),
+                        ModelsStatus::Ready => "Modèles locaux : prêts (Silero VAD, Smart Turn v3).".to_owned(),
+                        ModelsStatus::Failed(error) => format!("Modèles locaux indisponibles : {error}"),
+                    }}
+                </p>
+                <p class="hint">
+                    "Le moteur LLM et la voix changent tout de suite (la phrase en cours garde sa voix). Un changement de modèle Scribe ou de fin de tour s'applique à la session suivante."
                 </p>
             </section>
 
@@ -811,6 +1088,7 @@ pub fn App() -> impl IntoView {
                     "Niveau du micro"
                     <progress max="100" value=move || (state.level.get() * 400.0).min(100.0)></progress>
                 </label>
+                <p class="hint">{move || state.turn_info.get()}</p>
                 <p class="partial" aria-live="polite">{move || state.partial.get()}</p>
                 <ul class="committed">
                     {move || {

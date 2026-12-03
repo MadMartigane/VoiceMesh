@@ -31,6 +31,38 @@ check: secrets
 audit:
     cargo deny check
 
+# Download the local turn-taking models into local/models/ (git-ignored) and check their SHA-256.
+# Silero VAD (MIT), 16 kHz graph without the `If` operator; Pipecat Smart Turn v3.2 (BSD-2-Clause), fp32
+# graph (tract mis-computes the int8 one, see DECISIONS.md). Both pinned to a commit.
+models:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p local/models
+    fetch() {
+        local url="$1" file="local/models/$2" sum="$3"
+        if [ -f "$file" ] && echo "$sum  $file" | sha256sum --check --status; then
+            echo "$file: already there, checksum ok"
+            return
+        fi
+        echo "Downloading $file"
+        curl --fail --location --silent --show-error --output "$file.part" "$url"
+        if ! echo "$sum  $file.part" | sha256sum --check --status; then
+            rm -f "$file.part"
+            echo "$file: checksum mismatch, file removed" >&2
+            exit 1
+        fi
+        mv "$file.part" "$file"
+        echo "$file: checksum ok"
+    }
+    fetch "https://raw.githubusercontent.com/snakers4/silero-vad/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4/src/silero_vad/data/silero_vad_16k_op15.onnx" \
+        silero_vad_16k_op15.onnx 59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b
+    fetch "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx" \
+        smart-turn-v3.2-gpu.onnx ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be
+
+# Check the two models against onnxruntime reference values (needs `just models`).
+test-models:
+    cargo test --release models_match_onnxruntime -- --ignored
+
 # Fail if a local configuration or a model is tracked by git, or if a tracked file looks like it holds a key.
 secrets:
     #!/usr/bin/env bash

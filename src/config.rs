@@ -301,8 +301,17 @@ pub async fn load() -> (Config, ConfigSource) {
         .cache(web_sys::RequestCache::NoStore)
         .send()
         .await;
+    // Trunk's dev server answers a missing file with `index.html`.
     let response = match response {
-        Ok(response) if response.ok() => response,
+        Ok(response)
+            if response.ok()
+                && !response
+                    .headers()
+                    .get("content-type")
+                    .is_some_and(|value| value.contains("text/html")) =>
+        {
+            response
+        }
         Ok(_) | Err(_) => return (Config::default(), ConfigSource::Missing),
     };
     match response.text().await.map_err(|error| error.to_string()) {

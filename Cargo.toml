@@ -10,6 +10,8 @@ leptos = { version = "=0.8.22", features = ["csr"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = "0.22"
+rustfft = "6.4"
+tract-onnx = "=0.23.11"
 gloo-net = { version = "0.6", default-features = false, features = ["http"] }
 js-sys = "=0.3.107"
 wasm-bindgen = "=0.2.130"
@@ -55,6 +57,18 @@ web-sys = { version = "=0.3.107", features = [
     "Window",
     "console",
 ] }
+
+# tract pulls `rand`, whose `getrandom` needs the browser backend on wasm32.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+# Debug builds (`just dev`, `just check`) still run the ONNX inference and the
+# mel features at a usable speed.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"
