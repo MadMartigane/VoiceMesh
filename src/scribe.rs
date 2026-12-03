@@ -67,7 +67,7 @@ pub fn chunk_message(pcm: &[u8]) -> String {
         commit: false,
         sample_rate: SAMPLE_RATE,
     })
-    .unwrap_or_default()
+    .expect("a struct of strings, a bool and a number always serializes")
 }
 
 /// What the page needs to know about the session.
