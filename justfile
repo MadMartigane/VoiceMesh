@@ -3,9 +3,23 @@
 default:
     @just --list
 
-# Serve the app locally with live reload (microphone works on localhost).
-dev:
-    trunk serve
+# Serve the app locally with live reload (microphone works on localhost), with Pocket TTS on port 8000.
+# Starts Pocket TTS unless one already answers on port 8000; Ctrl+C stops both. Extra arguments go to `trunk serve`.
+dev *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if curl --silent --max-time 2 --output /dev/null http://localhost:8000/; then
+        echo "Pocket TTS already answers on port 8000: reusing it."
+    else
+        uvx pocket-tts serve --language french &
+        tts=$!
+        trap 'kill "$tts" 2>/dev/null || true; wait "$tts" 2>/dev/null || true' EXIT
+    fi
+    trunk serve {{args}}
+
+# Serve the app locally without starting Pocket TTS.
+serve *args:
+    trunk serve {{args}}
 
 # Build the production bundle into dist/.
 build:
