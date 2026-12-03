@@ -370,36 +370,53 @@ fn on_samples(state: UiState, session: &Rc<Session>, samples: &[f32]) {
             session.push_audio(mic::to_pcm16(&chunk));
         }
     }
-    let actions = run_local_turn(state, session, samples);
-    for action in actions {
-        on_turn_action(state, session, action);
+    match run_local_turn(session, samples) {
+        Ok(actions) => {
+            for action in actions {
+                on_turn_action(state, session, action);
+            }
+        }
+        Err(error) => {
+            // Without the VAD no turn would ever start or end: stop the session
+            // and say how to go on, rather than go on deaf.
+            session.local_turn.borrow_mut().take();
+            let session = Rc::clone(session);
+            // Out of the audio callback: shutting down drops its closure.
+            spawn_local(async move {
+                fail(
+                    state,
+                    &session,
+                    format!(
+                        "VAD local en erreur ({error}) ; choisis « Repli : VAD de Scribe » puis Démarrer"
+                    ),
+                );
+            });
+        }
     }
 }
 
-/// Runs the VAD on every full frame; returns what the detector asks for.
-fn run_local_turn(state: UiState, session: &Session, samples: &[f32]) -> Vec<TurnAction> {
+/// Runs the VAD on every full frame; returns what the detector asks for, or
+/// the VAD's error.
+fn run_local_turn(session: &Session, samples: &[f32]) -> Result<Vec<TurnAction>, String> {
     let mut local = session.local_turn.borrow_mut();
     let Some(local) = local.as_mut() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     local.frame.extend_from_slice(samples);
     let mut actions = Vec::new();
     while local.frame.len() >= FRAME_SAMPLES {
         let frame: Vec<f32> = local.frame.drain(..FRAME_SAMPLES).collect();
-        let probability = match local.models.borrow_mut().vad.probability(&frame) {
-            Ok(probability) => probability,
-            Err(error) => {
-                state
-                    .turn_info
-                    .set(format!("VAD local en erreur : {error}"));
-                0.0
-            }
-        };
+        let probability = local
+            .models
+            .borrow_mut()
+            .vad
+            .probability(&frame)
+            .map_err(|error| error.to_string())?;
         if let Some(action) = local.detector.push(&frame, probability) {
             actions.push(action);
         }
     }
-    actions
+    Ok(actions)
 }
 
 /// Acts on the local turn-taking: barge-in, Smart Turn, commit.
