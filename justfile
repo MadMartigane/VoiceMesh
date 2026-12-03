@@ -19,12 +19,13 @@ fmt:
 test:
     cargo test
 
-# Format check, lints for the host and the browser target, then tests.
+# Format check, lints for the host and the browser target, tests, then a debug Trunk build (covers index.html and the worklet copy).
 check:
     cargo fmt --all --check
     cargo clippy --all-targets -- -D warnings
     cargo clippy --target wasm32-unknown-unknown -- -D warnings
     cargo test
+    trunk build
 
 # Audit the dependencies with cargo-deny: advisories, licenses, bans, sources. Needs the network.
 audit:
