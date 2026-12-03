@@ -46,6 +46,7 @@ Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys 
 - The microphone needs a secure context: `localhost` or HTTPS.
 - The only JavaScript file allowed is `pcm-worklet.js` (the audio worklet, which cannot be written in Rust). It only mixes to mono and posts float blocks; resampling, VAD and Smart Turn are Rust. Everything else is Rust.
 - Pocket TTS (`pocket-tts serve`, port 8000) only allows the CORS origins `localhost:3000` and kyutai.org: the page reaches it through the Trunk proxy `/pocket-tts/` (`Trunk.toml`). A production bundle needs the same proxy in front of it.
+- The Z.ai Coding Plan API sends no CORS header either: an engine with `"base_url": "/zai-coding"` works only behind the Trunk dev proxy (`Trunk.toml`), which forwards the browser's `Authorization` header to `api.z.ai` and listens on `127.0.0.1` only. A production bundle needs the same proxy in front of it (a static server answers `index.html`); never publish `dist/` or expose the proxy.
 - The turn-taking models are not committed: `just models` downloads them with pinned URLs and SHA-256. tract mis-computes the int8 Smart Turn graph once optimized, so the fp32 graph is used; `just test-models` checks both models against onnxruntime reference values.
 - Model inference runs on the browser's main thread.
 
