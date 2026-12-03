@@ -21,8 +21,9 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 
 ## Branches
 
-- `main`: stable. Never commit to it directly, never push to it.
-- Every change goes through a pull request from a `feat/<name>` branch (or `fix/<name>`, `docs/<name>`, `chore/<name>`) created from `main`.
+- `main`: stable. Never commit to it directly, never push to it. Only a pull request from `develop` to `main` is allowed to ship to production.
+- `develop`: the integration branch. Every feature branch is created from `develop` and merged into `develop`.
+- Every change goes through a pull request from a `feat/<name>` branch (or `fix/<name>`, `docs/<name>`, `chore/<name>`) created from `develop` and targeting `develop`, never `main` directly.
 - Never merge a pull request, never deploy, never force-push or rewrite published history. Mad merges.
 
 ## Commits
