@@ -77,6 +77,10 @@ pub enum StreamEvent {
     Error(String),
 }
 
+/// Longest line, or non-streamed answer, the parser keeps: beyond it the
+/// stream is reported as an error instead of growing without bound.
+const MAX_BUFFER_BYTES: usize = 1 << 20;
+
 /// Reads server-sent events (`data: {…}` lines) from byte chunks, tolerating
 /// lines and UTF-8 characters split across chunks. A server that ignores
 /// `stream: true` and answers one JSON document is handled by [`SseParser::finish`].
@@ -85,6 +89,7 @@ pub struct SseParser {
     buffer: Vec<u8>,
     saw_event: bool,
     done: bool,
+    overflowed: bool,
 }
 
 /// The text of a chunk (`choices[0].delta.content`) or of a whole answer
@@ -110,36 +115,63 @@ fn parse_payload(payload: &str) -> Option<StreamEvent> {
 impl SseParser {
     /// Feeds bytes; returns the events of the complete lines.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
-        self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
+        if self.overflowed {
+            return events;
+        }
+        self.buffer.extend_from_slice(bytes);
         while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.buffer.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim();
-            let Some(payload) = line.strip_prefix("data:") else {
-                continue;
-            };
-            self.saw_event = true;
-            let payload = payload.trim();
-            if payload == "[DONE]" {
-                self.done = true;
-                continue;
-            }
-            if !self.done
-                && let Some(event) = parse_payload(payload)
-            {
-                events.push(event);
-            }
+            self.read_line(&line, &mut events);
+        }
+        if self.buffer.len() > MAX_BUFFER_BYTES {
+            self.buffer = Vec::new();
+            self.overflowed = true;
+            events.push(StreamEvent::Error(format!(
+                "réponse illisible : plus de {} Mo sans fin de ligne",
+                MAX_BUFFER_BYTES >> 20
+            )));
         }
         events
     }
 
-    /// Ends the stream: a non-streamed JSON answer, if that is what came.
+    /// One line of the stream; only `data:` lines matter.
+    fn read_line(&mut self, line: &[u8], events: &mut Vec<StreamEvent>) {
+        let line = String::from_utf8_lossy(line);
+        let Some(payload) = line.trim().strip_prefix("data:") else {
+            return;
+        };
+        self.saw_event = true;
+        let payload = payload.trim();
+        if payload == "[DONE]" {
+            self.done = true;
+            return;
+        }
+        if !self.done
+            && let Some(event) = parse_payload(payload)
+        {
+            events.push(event);
+        }
+    }
+
+    /// Ends the stream: the last `data:` line when the server did not end it
+    /// with a newline, or a non-streamed JSON answer, if that is what came.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
-        let rest = String::from_utf8_lossy(&self.buffer).trim().to_owned();
-        self.buffer.clear();
+        let rest = std::mem::take(&mut self.buffer);
+        let mut events = Vec::new();
+        if self.overflowed {
+            return events;
+        }
+        if String::from_utf8_lossy(&rest)
+            .trim_start()
+            .starts_with("data:")
+        {
+            self.read_line(&rest, &mut events);
+            return events;
+        }
+        let rest = String::from_utf8_lossy(&rest).trim().to_owned();
         if self.saw_event || rest.is_empty() {
-            return Vec::new();
+            return events;
         }
         parse_payload(&rest).into_iter().collect()
     }
@@ -179,6 +211,7 @@ pub async fn complete(
     let mut parser = SseParser::default();
     let mut reply = String::new();
     let mut provider_error = None;
+    // Returns false once the stream reported an error: reading further is useless.
     let mut handle = |events: Vec<StreamEvent>, reply: &mut String| {
         for event in events {
             match event {
@@ -189,16 +222,14 @@ pub async fn complete(
                 StreamEvent::Error(message) => provider_error = Some(message),
             }
         }
+        provider_error.is_none()
     };
     let streamed = http::post_stream(
         &engine.completions_url(),
         &headers,
         Body::Json(body),
         &abort.signal(),
-        |bytes| {
-            handle(parser.feed(bytes), &mut reply);
-            true
-        },
+        |bytes| handle(parser.feed(bytes), &mut reply),
     )
     .await;
     streamed.map_err(LlmError::Fetch)?;
@@ -248,6 +279,36 @@ mod tests {
                 StreamEvent::Delta("jour é".into())
             ]
         );
+    }
+
+    #[test]
+    fn reads_a_last_data_line_without_a_newline() {
+        let mut parser = SseParser::default();
+        let mut events =
+            parser.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"Bon\"}}]}\n\n");
+        events.extend(parser.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"jour\"}}]}"));
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            [
+                StreamEvent::Delta("Bon".into()),
+                StreamEvent::Delta("jour".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_without_end_is_bounded() {
+        let mut parser = SseParser::default();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut events = Vec::new();
+        for _ in 0..20 {
+            events.extend(parser.feed(&chunk));
+        }
+        assert!(matches!(events.as_slice(), [StreamEvent::Error(_)]));
+        assert!(parser.buffer.is_empty());
+        assert!(parser.feed(b"data: [DONE]\n").is_empty());
+        assert!(parser.finish().is_empty());
     }
 
     #[test]
