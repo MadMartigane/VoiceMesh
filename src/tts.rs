@@ -35,6 +35,9 @@ const START_MARGIN_SECONDS: f64 = 0.05;
 #[derive(Default)]
 pub struct SentenceSplitter {
     buffer: String,
+    /// Bytes of `buffer` already searched for a sentence end: each push only
+    /// reads the new text, so a long reply costs linear time.
+    scanned: usize,
 }
 
 fn is_sentence_end(c: char) -> bool {
@@ -46,28 +49,10 @@ impl SentenceSplitter {
     pub fn push(&mut self, text: &str) -> Vec<String> {
         self.buffer.push_str(text);
         let mut sentences = Vec::new();
-        loop {
-            let chars: Vec<(usize, char)> = self.buffer.char_indices().collect();
-            let mut cut = None;
-            for (position, (index, c)) in chars.iter().enumerate() {
-                if !is_sentence_end(*c) {
-                    continue;
-                }
-                // A sentence ends at the punctuation followed by a space (so that
-                // "3.5" or "..." in progress is not cut), or at a newline.
-                let next = chars.get(position + 1).map(|(_, c)| *c);
-                let ends = *c == '\n' || next.is_some_and(char::is_whitespace);
-                let end = index + c.len_utf8();
-                if ends && self.buffer[..end].trim().chars().count() >= MIN_SENTENCE_CHARS {
-                    cut = Some(end);
-                    break;
-                }
-            }
-            let Some(end) = cut else {
-                break;
-            };
+        while let Some(end) = self.next_cut() {
             let sentence = clean_for_speech(&self.buffer[..end]);
             self.buffer.drain(..end);
+            self.scanned = 0;
             if !sentence.is_empty() {
                 sentences.push(sentence);
             }
@@ -75,8 +60,36 @@ impl SentenceSplitter {
         sentences
     }
 
+    /// The end of the first complete sentence after `scanned`, if any. A
+    /// sentence ends at the punctuation followed by a space (so that "3.5" or
+    /// "..." in progress is not cut), or at a newline.
+    fn next_cut(&mut self) -> Option<usize> {
+        let base = self.scanned;
+        let mut chars = self.buffer[base..].char_indices().peekable();
+        while let Some((offset, c)) = chars.next() {
+            if !is_sentence_end(c) {
+                continue;
+            }
+            let index = base + offset;
+            let next = chars.peek().map(|(_, c)| *c);
+            if c != '\n' && next.is_none() {
+                // The character that decides has not arrived: look here again.
+                self.scanned = index;
+                return None;
+            }
+            let ends = c == '\n' || next.is_some_and(char::is_whitespace);
+            let end = index + c.len_utf8();
+            if ends && self.buffer[..end].trim().chars().count() >= MIN_SENTENCE_CHARS {
+                return Some(end);
+            }
+        }
+        self.scanned = self.buffer.len();
+        None
+    }
+
     /// The text left at the end of the reply.
     pub fn flush(&mut self) -> Option<String> {
+        self.scanned = 0;
         let rest = clean_for_speech(&std::mem::take(&mut self.buffer));
         (!rest.is_empty()).then_some(rest)
     }
@@ -526,6 +539,34 @@ mod tests {
         );
         assert_eq!(splitter.flush(), Some("Et toi ?".into()));
         assert_eq!(splitter.flush(), None);
+    }
+
+    #[test]
+    fn the_cuts_do_not_depend_on_how_the_text_arrives() {
+        let text = "Première phrase assez longue. Ok. Puis une question ?\nUne liste\n\
+                    sans point final, 3.5 et … encore ! Fin";
+        let mut whole = SentenceSplitter::default();
+        let mut expected = whole.push(text);
+        expected.extend(whole.flush());
+        for size in [1, 2, 3, 7] {
+            let chars: Vec<char> = text.chars().collect();
+            let mut splitter = SentenceSplitter::default();
+            let mut sentences = Vec::new();
+            for piece in chars.chunks(size) {
+                sentences.extend(splitter.push(&piece.iter().collect::<String>()));
+            }
+            sentences.extend(splitter.flush());
+            assert_eq!(sentences, expected, "pieces of {size} characters");
+        }
+        assert_eq!(
+            expected,
+            [
+                "Première phrase assez longue.",
+                "Ok. Puis une question ?",
+                "Une liste sans point final, 3.5 et …",
+                "encore ! Fin"
+            ]
+        );
     }
 
     #[test]
