@@ -1,0 +1,11 @@
+# Trunk configuration. `trunk serve` serves on http://localhost:8080, where the
+# browser allows the microphone (secure context).
+
+[build]
+target = "index.html"
+dist = "dist"
+
+[serve]
+address = "127.0.0.1"
+port = 8080
+open = false
