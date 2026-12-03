@@ -64,6 +64,6 @@ Never commit a secret: no API key, no token, no `.env` file. The ElevenLabs and 
 
 ## Verification
 
-Run `just check` before every commit. It runs formatting, the lints for the host and the browser target, then the tests. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone and a real ElevenLabs key cannot be run by an agent: say so in the pull request and describe what Mad should see.
+Run `just check` before every commit. It runs formatting, the lints for the host and the browser target, the tests, then a debug Trunk build. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone and a real ElevenLabs key cannot be run by an agent: say so in the pull request and describe what Mad should see.
 Never use `git commit --no-verify` without the user's approval.
 The pre-commit hook in `.githooks/pre-commit` runs `just audit` (cargo-deny). It needs network access. Enable it with `git config core.hooksPath .githooks`.
