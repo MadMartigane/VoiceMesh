@@ -311,7 +311,9 @@ impl Session {
         }
     }
 
-    /// Commits what is left of the segment (the samples of the last, incomplete chunk).
+    /// Ends the segment with what is left (the samples of the last, incomplete
+    /// chunk): `commit: true` in a manual session, trailing silence for the
+    /// server's VAD in a vad session (`scribe::final_messages`).
     fn commit_pending(&self) -> bool {
         let pending: Vec<f32> = self.pending.borrow_mut().drain(..).collect();
         self.ready.get()
@@ -319,7 +321,7 @@ impl Session {
                 .scribe
                 .borrow()
                 .as_ref()
-                .is_some_and(|scribe| scribe.send_commit(&mic::to_pcm16(&pending)))
+                .is_some_and(|scribe| scribe.finish_segment(&mic::to_pcm16(&pending)))
     }
 
     /// Releases the microphone and the socket. Safe to call twice.

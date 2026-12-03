@@ -26,6 +26,11 @@ const VAD_SILENCE_SECS: &str = "0.3";
 /// 10 ms of 16-bit silence at 16 kHz, sent with a commit that has no audio left.
 const COMMIT_SILENCE: [u8; 320] = [0; 320];
 
+/// Silence sent to end a segment in a `vad` session: twice `VAD_SILENCE_SECS`,
+/// in 100 ms chunks, so that the server's own VAD commits it.
+const VAD_FLUSH_CHUNKS: usize = 6;
+const VAD_FLUSH_CHUNK: [u8; 3_200] = [0; 3_200];
+
 /// WebSocket `readyState` value of an open connection.
 const READY_STATE_OPEN: u16 = 1;
 
@@ -139,9 +144,32 @@ pub fn parse_server_message(raw: &str) -> Option<ScribeEvent> {
     }
 }
 
+/// The messages that close the current segment, with the audio not sent yet.
+///
+/// - `manual`: that audio (or 10 ms of silence) with `commit: true`.
+/// - `vad`: the documentation describes only the server's VAD commit; whether a
+///   `commit: true` is accepted in a `vad` session is not documented, and it
+///   cannot be tried without a key. So nothing carries `commit: true`: the audio
+///   is followed by 0.6 s of silence, which the server's VAD (0.3 s) commits.
+pub fn final_messages(strategy: CommitStrategy, pcm: &[u8]) -> Vec<String> {
+    match strategy {
+        CommitStrategy::Manual if pcm.is_empty() => vec![chunk_message(&COMMIT_SILENCE, true)],
+        CommitStrategy::Manual => vec![chunk_message(pcm, true)],
+        CommitStrategy::Vad => {
+            let mut messages = Vec::with_capacity(VAD_FLUSH_CHUNKS + 1);
+            if !pcm.is_empty() {
+                messages.push(chunk_message(pcm, false));
+            }
+            messages.extend((0..VAD_FLUSH_CHUNKS).map(|_| chunk_message(&VAD_FLUSH_CHUNK, false)));
+            messages
+        }
+    }
+}
+
 /// An open Scribe WebSocket and the closures that feed its events.
 pub struct ScribeSession {
     socket: WebSocket,
+    strategy: CommitStrategy,
     _on_open: Closure<dyn FnMut()>,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
     _on_error: Closure<dyn FnMut()>,
@@ -195,6 +223,7 @@ impl ScribeSession {
 
         Ok(Self {
             socket,
+            strategy,
             _on_open: on_open,
             _on_message: on_message,
             _on_error: on_error,
@@ -207,22 +236,20 @@ impl ScribeSession {
         self.send(pcm, false)
     }
 
-    /// Sends the last PCM of the segment with `commit: true`. An empty `pcm` is
-    /// replaced by 10 ms of silence, so that the message always carries audio.
-    pub fn send_commit(&self, pcm: &[u8]) -> bool {
-        if pcm.is_empty() {
-            self.send(&COMMIT_SILENCE, true)
-        } else {
-            self.send(pcm, true)
-        }
+    /// Ends the current segment with the audio not sent yet (see
+    /// `final_messages`). Returns false when the socket is not open or a send failed.
+    pub fn finish_segment(&self, pcm: &[u8]) -> bool {
+        final_messages(self.strategy, pcm)
+            .iter()
+            .all(|message| self.send_text(message))
     }
 
     fn send(&self, pcm: &[u8], commit: bool) -> bool {
-        self.socket.ready_state() == READY_STATE_OPEN
-            && self
-                .socket
-                .send_with_str(&chunk_message(pcm, commit))
-                .is_ok()
+        self.send_text(&chunk_message(pcm, commit))
+    }
+
+    fn send_text(&self, message: &str) -> bool {
+        self.socket.ready_state() == READY_STATE_OPEN && self.socket.send_with_str(message).is_ok()
     }
 
     /// Closes the connection. No further event is reported.
@@ -273,6 +300,49 @@ mod tests {
             serde_json::from_str(&chunk_message(&[0, 0], true)).expect("valid JSON");
         assert_eq!(message["commit"], true);
         assert_eq!(COMMIT_SILENCE.len(), 320);
+    }
+
+    fn commits(messages: &[String]) -> Vec<bool> {
+        messages
+            .iter()
+            .map(|message| {
+                let value: serde_json::Value = serde_json::from_str(message).expect("valid JSON");
+                value["commit"].as_bool().expect("a bool")
+            })
+            .collect()
+    }
+
+    fn audio_bytes(messages: &[String]) -> usize {
+        messages
+            .iter()
+            .map(|message| {
+                let value: serde_json::Value = serde_json::from_str(message).expect("valid JSON");
+                let audio = value["audio_base_64"].as_str().expect("a string");
+                STANDARD.decode(audio).expect("base64").len()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_manual_session_ends_with_one_commit() {
+        assert_eq!(
+            commits(&final_messages(CommitStrategy::Manual, &[1, 2])),
+            [true]
+        );
+        let empty = final_messages(CommitStrategy::Manual, &[]);
+        assert_eq!(commits(&empty), [true]);
+        assert_eq!(audio_bytes(&empty), 320);
+    }
+
+    #[test]
+    fn a_vad_session_never_sends_commit_but_enough_silence() {
+        for pcm in [&[][..], &[1, 2, 3, 4][..]] {
+            let messages = final_messages(CommitStrategy::Vad, pcm);
+            assert!(commits(&messages).iter().all(|commit| !commit));
+            let silence_ms = (audio_bytes(&messages) - pcm.len()) / 32;
+            let threshold_ms: usize = 300; // VAD_SILENCE_SECS
+            assert!(silence_ms >= 2 * threshold_ms, "{silence_ms} ms");
+        }
     }
 
     #[test]

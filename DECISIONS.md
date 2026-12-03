@@ -27,7 +27,8 @@ Points marked **(Mad to confirm)** were left open by `JALON_2.md` and decided by
 
 - **Decision.** In the "Locale" mode the Scribe session opens with `commit_strategy=manual`, and the page sends `commit: true` when the local detector ends the turn. A menu switches to "Repli : VAD de Scribe" (`commit_strategy=vad`, as in milestone 1); the page also falls back to it at start, with the reason shown, when the models are missing or fail to load. Barge-in: in local mode, speech detected by the VAD while the reply plays; in fallback mode, a non-empty partial transcript. A mode change applies at the next session.
 - **Why.** The documentation says manual commit is the strategy for an external turn detector; manual mode still auto-commits after about 36 s of uncommitted audio. Keeping the fallback lets milestone 2 work without the models.
-- **Uncertain.** Whether Scribe accepts `commit: true` in a `vad` session (sent by Arrêter in fallback mode); whether a commit on a segment shorter than 2 s returns text. Not testable without a key.
+- **Arrêter in fallback mode.** The documentation describes `commit: true` only for manual sessions, and whether a `vad` session accepts it cannot be tried without a key. So in a `vad` session Arrêter never sends `commit: true`: it sends the audio left followed by 0.6 s of silence (twice the 0.3 s threshold), which the server's VAD commits by its documented behaviour; the 3 s limit of Arrêter still applies (review of PR #3).
+- **Uncertain.** Whether the server's VAD commits on silence sent faster than real time; whether a commit on a segment shorter than 2 s returns text. Not testable without a key.
 - **Source.** Scribe guide "Transcripts and commit strategies"; `src/scribe.rs`, `src/ui.rs`.
 
 ### D-2026-12-03-20. The models are downloaded, pinned and checked, never committed
