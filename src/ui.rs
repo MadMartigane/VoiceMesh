@@ -211,6 +211,8 @@ fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
             state
                 .status
                 .set(Status::Failed("erreur de connexion WebSocket".to_owned()));
+            // Release the microphone even if the browser never sends a `close` afterwards.
+            session.shutdown_later();
         }
         ScribeEvent::Closed { code, reason } => {
             if !matches!(state.status.get_untracked(), Status::Failed(_)) {
