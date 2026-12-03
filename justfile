@@ -73,7 +73,16 @@ secrets:
         echo "$tracked" >&2
         exit 1
     fi
-    if git grep -nIE '(sk_[0-9a-f]{40,}|sk-[A-Za-z0-9_-]{20,}|Bearer [A-Za-z0-9._-]{20,})' -- ':!justfile'; then
+    # Key formats: ElevenLabs, OpenAI-style, Bearer headers, Google, Groq, xAI,
+    # Hugging Face, GitHub, AWS, PEM private keys. Searched in the index, i.e.
+    # what a commit would contain.
+    keys='(sk_[0-9a-f]{40,}|sk-[A-Za-z0-9_-]{20,}|Bearer [A-Za-z0-9._-]{20,}|AIza[0-9A-Za-z_-]{35}|gsk_[A-Za-z0-9]{40,}|xai-[A-Za-z0-9]{40,}|hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)'
+    if git grep --cached -nIE "$keys" -- ':!justfile'; then
         echo "A tracked file looks like it holds an API key or a token." >&2
+        exit 1
+    fi
+    # Any provider's key in a JSON configuration: an "api_key" set to a string.
+    if git grep --cached -nIE '"api_key"[[:space:]]*:[[:space:]]*"[^"]+"' -- '*.json'; then
+        echo "A tracked JSON file sets an api_key: keys belong in local/config.local.json only." >&2
         exit 1
     fi
