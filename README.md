@@ -21,7 +21,7 @@ Install these tools per user. They need no `sudo`.
 2. Install Trunk 0.22.1 from its [release page](https://github.com/trunk-rs/trunk/releases). Place the binary in `~/.cargo/bin`.
 3. Install the task runner once with `cargo install --locked just`, and the dependency auditor with `cargo install --locked --version 0.20.2 cargo-deny`.
 4. Enable the Git hooks once with `git config core.hooksPath .githooks`. The pre-commit hook runs `just audit`, which needs network access.
-5. Copy `local/config.example.json` to `local/config.local.json` and fill in your LLM engines (base URL, model, key) and, if you want, the ElevenLabs key. See [`local/README.md`](local/README.md). This file is git-ignored; never commit it.
+5. Copy `local/config.example.json` to `local/config.local.json` and fill in your LLM engines (base URL, model, key) and, if you want, the ElevenLabs key. See [`local/README.md`](local/README.md). This file is git-ignored; never commit it. For the Z.ai GLM Coding Plan, set `"base_url": "/zai-coding"` with a key from the "Personal Coding Plan" tab: its API sends no CORS header, so Trunk proxies it (`Trunk.toml`).
 6. Run `just models` once: it downloads Silero VAD and Smart Turn v3 into `local/models/` (git-ignored) and checks their SHA-256.
 7. Start Pocket TTS in another terminal, French model: `uvx pocket-tts serve --language french` (port 8000). Trunk proxies it at `/pocket-tts/` because its CORS only allows `localhost:3000`.
 8. Run `just dev`, then open <http://localhost:8080> (the microphone needs `localhost` or HTTPS). Choose the LLM engine, the Scribe model, the voice language and the voice, press "Démarrer" and speak.

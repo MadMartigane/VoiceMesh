@@ -16,3 +16,11 @@ open = false
 [[proxy]]
 backend = "http://localhost:8000/"
 rewrite = "/pocket-tts/"
+
+# The Z.ai Coding Plan API answers the CORS preflight without any
+# `Access-Control-Allow-Origin` header, so the browser blocks a direct call.
+# Proxying it through Trunk makes it same-origin for the page: an engine with
+# `"base_url": "/zai-coding"` calls http://localhost:8080/zai-coding/chat/completions.
+[[proxy]]
+backend = "https://api.z.ai/api/coding/paas/v4/"
+rewrite = "/zai-coding/"
