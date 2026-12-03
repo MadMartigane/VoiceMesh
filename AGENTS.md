@@ -51,6 +51,16 @@ Never commit a secret: no API key, no token, no `.env` file. The ElevenLabs and 
 - Any `Resource not accessible by integration`, 403 or 401 on a GitHub action triggers a credential check before anything is reported to Mad: `gh auth status`, then `gh api -i user` to read the `X-Oauth-Scopes` header, then `gh api repos/MadMartigane/VoiceMesh --jq .permissions`. Report the exact result of that check, not a guess.
 - If the token is missing or revoked, re-authorize with `gh auth login --web --scopes repo,workflow` (device flow, Mad signed in to GitHub in BB8's browser), then `gh auth setup-git`.
 
+## Butler review workflow
+
+- Butler (Mad's other agent) reviews BB8's pull requests. He has the same GitHub rights as BB8: the MadMartigane account through the `gh` CLI. His comments therefore appear under MadMartigane.
+- BB8 follows each open pull request continuously through GitHub notifications for new comments and new pushes on the branch. No polling loop.
+- Butler posts his review findings as comments on the pull request itself, never in another channel, and never merges.
+- BB8 challenges every finding before applying it:
+  - if the finding is confirmed, BB8 fixes it with a conventional commit on the same branch;
+  - if it is not, BB8 contests it in a reply comment on the pull request, with the reason.
+- Mad still merges. Neither BB8 nor Butler merges, deploys or force-pushes.
+
 ## Verification
 
 Run `just check` before every commit. It runs formatting, the lints for the host and the browser target, then the tests. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone and a real ElevenLabs key cannot be run by an agent: say so in the pull request and describe what Mad should see.
