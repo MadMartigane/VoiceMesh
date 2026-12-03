@@ -7,7 +7,7 @@
 //! - A new transcript while a reply is in flight, a barge-in or Stop interrupt
 //!   the reply: the request is aborted and the sound cut. The part of the reply
 //!   already received stays in the history, so that the LLM knows where it was
-//!   interrupted.
+//!   interrupted. The same holds when the stream fails or times out midway.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -76,6 +76,16 @@ pub struct Conversation {
     /// The reply received so far for the current turn.
     partial: RefCell<String>,
     speaker: RefCell<Option<Rc<Speaker>>>,
+}
+
+/// Appended to a reply cut before its end, on screen and in the history.
+const CUT_MARK: &str = " […interrompu]";
+
+/// The history entry for a reply cut before its end: what was received, marked
+/// as cut, or nothing when nothing came.
+fn cut_reply(partial: &str) -> Option<Message> {
+    let partial = partial.trim_end();
+    (!partial.trim().is_empty()).then(|| Message::assistant(format!("{partial}{CUT_MARK}")))
 }
 
 fn push_line(signals: ConversationSignals, who: Who, text: String, detail: String) -> usize {
@@ -158,25 +168,27 @@ impl Conversation {
         }
         let partial = std::mem::take(&mut *self.partial.borrow_mut());
         if self.signals.thinking.get_untracked() {
-            if partial.trim().is_empty() {
-                // Nothing came yet: drop the empty reply line.
-                self.signals.lines.update(|lines| {
-                    if lines
-                        .last()
-                        .is_some_and(|line| line.who == Who::Assistant && line.text.is_empty())
-                    {
-                        lines.pop();
-                    }
-                });
-            } else {
-                self.history
-                    .borrow_mut()
-                    .push(Message::assistant(format!("{partial} […interrompu]")));
-                self.signals.lines.update(|lines| {
-                    if let Some(line) = lines.iter_mut().rev().find(|l| l.who == Who::Assistant) {
-                        line.text.push_str(" […interrompu]");
-                    }
-                });
+            match cut_reply(&partial) {
+                None => {
+                    // Nothing came yet: drop the empty reply line.
+                    self.signals.lines.update(|lines| {
+                        if lines
+                            .last()
+                            .is_some_and(|line| line.who == Who::Assistant && line.text.is_empty())
+                        {
+                            lines.pop();
+                        }
+                    });
+                }
+                Some(message) => {
+                    self.history.borrow_mut().push(message);
+                    self.signals.lines.update(|lines| {
+                        if let Some(line) = lines.iter_mut().rev().find(|l| l.who == Who::Assistant)
+                        {
+                            line.text.push_str(CUT_MARK);
+                        }
+                    });
+                }
             }
         }
         self.signals.thinking.set(false);
@@ -279,8 +291,18 @@ impl Conversation {
                 if let Some(speaker) = speaker.as_ref() {
                     speaker.stop();
                 }
-                if partial.trim().is_empty() {
-                    remove_line(signals, line);
+                // Like an interruption (D-2026-12-03-18): the part already
+                // shown and heard stays in the history, marked as cut.
+                match cut_reply(&partial) {
+                    None => remove_line(signals, line),
+                    Some(message) => {
+                        self.history.borrow_mut().push(message);
+                        signals.lines.update(|lines| {
+                            if let Some(entry) = lines.get_mut(line) {
+                                entry.text.push_str(CUT_MARK);
+                            }
+                        });
+                    }
                 }
                 let message = match error {
                     LlmError::Fetch(FetchError::Aborted) if self.timed_out.get() => format!(
@@ -301,4 +323,23 @@ fn remove_line(signals: ConversationSignals, index: usize) {
             lines.remove(index);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_reply_keeps_what_came_marked_as_cut() {
+        assert_eq!(
+            cut_reply("Paris est la capitale de "),
+            Some(Message::assistant("Paris est la capitale de […interrompu]"))
+        );
+    }
+
+    #[test]
+    fn nothing_received_leaves_no_history_entry() {
+        assert_eq!(cut_reply(""), None);
+        assert_eq!(cut_reply("  \n"), None);
+    }
 }

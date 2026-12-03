@@ -44,7 +44,7 @@ Points marked **(Mad to confirm)** were left open by `JALON_2.md` and decided by
 
 ### D-2026-12-03-18. The interrupted reply stays in the history; history restarts at each Start
 
-- **Decision.** On barge-in, the voice stops, the LLM stream is aborted, and the partial reply is kept in the history with "[…interrompu]". Pressing Démarrer starts a new conversation.
+- **Decision.** On barge-in, the voice stops, the LLM stream is aborted, and the partial reply is kept in the history with "[…interrompu]". The same applies when the stream fails or times out midway (error line shown, then the cut reply kept), so that the history matches what was shown and heard. Pressing Démarrer starts a new conversation.
 - **Why.** The model then knows what the user heard. A new session is a new conversation for a POC.
 - **Source.** `src/conversation.rs`.
 
