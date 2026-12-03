@@ -3,7 +3,7 @@
 //! The worklet (`pcm-worklet.js`, the only JavaScript file) posts 100 ms buffers of
 //! 16 kHz mono signed 16-bit little-endian PCM; they are handed to a callback.
 
-use js_sys::{ArrayBuffer, Object, Reflect, Uint8Array};
+use js_sys::{ArrayBuffer, Object, Promise, Reflect, Uint8Array};
 use leptos::prelude::window;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -74,6 +74,10 @@ impl Mic {
     /// first `await`, while the browser still counts the user gesture.
     pub async fn open(on_chunk: impl FnMut(Vec<u8>) + 'static) -> Result<Self, String> {
         let context = AudioContext::new().map_err(describe)?;
+        // Ask for the context to start right now, still inside the user gesture
+        // (Safari may refuse a `resume()` issued after an `await`). The result is
+        // awaited later, in `wire`.
+        let started = context.resume().map_err(describe)?;
         let stream = match Self::get_stream().await {
             Ok(stream) => stream,
             Err(error) => {
@@ -81,7 +85,7 @@ impl Mic {
                 return Err(error);
             }
         };
-        match Self::wire(&context, &stream, on_chunk).await {
+        match Self::wire(&context, started, &stream, on_chunk).await {
             Ok((source, node, sink, on_message)) => Ok(Self {
                 context,
                 stream,
@@ -114,6 +118,7 @@ impl Mic {
 
     async fn wire(
         context: &AudioContext,
+        started: Promise,
         stream: &MediaStream,
         mut on_chunk: impl FnMut(Vec<u8>) + 'static,
     ) -> Result<
@@ -125,9 +130,7 @@ impl Mic {
         ),
         String,
     > {
-        JsFuture::from(context.resume().map_err(describe)?)
-            .await
-            .map_err(describe)?;
+        JsFuture::from(started).await.map_err(describe)?;
         let module = context
             .audio_worklet()
             .map_err(describe)?
