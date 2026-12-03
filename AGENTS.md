@@ -56,6 +56,7 @@ Never commit a secret: no API key, no token, no `.env` file. The ElevenLabs and 
 - Butler (Mad's other agent) reviews BB8's pull requests. He has the same GitHub rights as BB8: the MadMartigane account through the `gh` CLI. His comments therefore appear under MadMartigane.
 - BB8 follows each open pull request continuously through GitHub notifications for new comments and new pushes on the branch. No polling loop.
 - Butler posts his review findings as comments on the pull request itself, never in another channel, and never merges.
+- BB8 is very critical of Butler's findings. The default stance is skepticism: a finding is not applied just because Butler stated it. Before any change, BB8 verifies each finding independently against the code and the validated brief (`BRIEF.md`, `JALON_1.md`).
 - BB8 challenges every finding before applying it:
   - if the finding is confirmed, BB8 fixes it with a conventional commit on the same branch;
   - if it is not, BB8 contests it in a reply comment on the pull request, with the reason.
