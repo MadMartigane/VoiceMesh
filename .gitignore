@@ -22,3 +22,8 @@ Thumbs.db
 
 # Repository-local toolchain (scripts/bootstrap.sh)
 .tools/
+
+# Local configuration and models (see local/README.md): never committed
+/local/*
+!/local/README.md
+!/local/config.example.json

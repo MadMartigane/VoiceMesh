@@ -136,3 +136,14 @@ input:focus-visible {
   color: var(--color-muted);
   font-size: 0.85rem;
 }
+
+.hidden {
+  display: none;
+}
+
+.select {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0.5rem 0;
+}

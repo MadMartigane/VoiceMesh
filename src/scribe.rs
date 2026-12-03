@@ -23,6 +23,9 @@ const ENDPOINT: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
 /// The documented range is 0.192 to 3.0; 0.3 is the grace period of the brief.
 const VAD_SILENCE_SECS: &str = "0.3";
 
+/// 10 ms of 16-bit silence at 16 kHz, sent with a commit that has no audio left.
+const COMMIT_SILENCE: [u8; 320] = [0; 320];
+
 /// WebSocket `readyState` value of an open connection.
 const READY_STATE_OPEN: u16 = 1;
 
@@ -39,12 +42,29 @@ fn percent_encode(value: &str) -> String {
     encoded
 }
 
-/// Builds the connection URL: Scribe v3 Live, 16 kHz PCM, French hint,
-/// automatic commit on silence (VAD), single-use `token`.
-pub fn connection_url(token: &str) -> String {
+/// Who decides the end of a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitStrategy {
+    /// Scribe's server VAD commits after `VAD_SILENCE_SECS` of silence
+    /// (milestone 1, and the fallback of milestone 2).
+    Vad,
+    /// The page commits (`commit: true`) when the local turn-taking (VAD + Smart
+    /// Turn) decides that the turn is over.
+    Manual,
+}
+
+/// Builds the connection URL: the chosen realtime `model_id`, 16 kHz PCM, French
+/// hint, the commit strategy, single-use `token`.
+pub fn connection_url(token: &str, model_id: &str, strategy: CommitStrategy) -> String {
+    let commit = match strategy {
+        CommitStrategy::Vad => {
+            format!("commit_strategy=vad&vad_silence_threshold_secs={VAD_SILENCE_SECS}")
+        }
+        CommitStrategy::Manual => "commit_strategy=manual".to_owned(),
+    };
     format!(
-        "{ENDPOINT}?model_id=scribe_v3_live&audio_format=pcm_{SAMPLE_RATE}&language_code=fr\
-         &commit_strategy=vad&vad_silence_threshold_secs={VAD_SILENCE_SECS}&token={}",
+        "{ENDPOINT}?model_id={}&audio_format=pcm_{SAMPLE_RATE}&language_code=fr&{commit}&token={}",
+        percent_encode(model_id),
         percent_encode(token)
     )
 }
@@ -57,14 +77,14 @@ struct InputAudioChunk<'a> {
     sample_rate: u32,
 }
 
-/// The `input_audio_chunk` message for a PCM buffer. `commit` stays false: the
-/// server commits by itself on silence.
-pub fn chunk_message(pcm: &[u8]) -> String {
+/// The `input_audio_chunk` message for a PCM buffer. `commit: true` closes the
+/// current segment: the server answers with its `committed_transcript`.
+pub fn chunk_message(pcm: &[u8], commit: bool) -> String {
     let audio = STANDARD.encode(pcm);
     serde_json::to_string(&InputAudioChunk {
         message_type: "input_audio_chunk",
         audio_base_64: &audio,
-        commit: false,
+        commit,
         sample_rate: SAMPLE_RATE,
     })
     .expect("a struct of strings, a bool and a number always serializes")
@@ -130,8 +150,13 @@ pub struct ScribeSession {
 
 impl ScribeSession {
     /// Opens the WebSocket with the single-use `token` and reports every event to `on_event`.
-    pub fn connect(token: &str, on_event: impl Fn(ScribeEvent) + 'static) -> Result<Self, String> {
-        let socket = WebSocket::new(&connection_url(token))
+    pub fn connect(
+        token: &str,
+        model_id: &str,
+        strategy: CommitStrategy,
+        on_event: impl Fn(ScribeEvent) + 'static,
+    ) -> Result<Self, String> {
+        let socket = WebSocket::new(&connection_url(token, model_id, strategy))
             .map_err(|_| "impossible d'ouvrir la connexion WebSocket".to_owned())?;
         let on_event = Rc::new(on_event);
 
@@ -179,8 +204,25 @@ impl ScribeSession {
 
     /// Sends a PCM buffer. Returns false when the socket is not open or the send failed.
     pub fn send_audio(&self, pcm: &[u8]) -> bool {
+        self.send(pcm, false)
+    }
+
+    /// Sends the last PCM of the segment with `commit: true`. An empty `pcm` is
+    /// replaced by 10 ms of silence, so that the message always carries audio.
+    pub fn send_commit(&self, pcm: &[u8]) -> bool {
+        if pcm.is_empty() {
+            self.send(&COMMIT_SILENCE, true)
+        } else {
+            self.send(pcm, true)
+        }
+    }
+
+    fn send(&self, pcm: &[u8], commit: bool) -> bool {
         self.socket.ready_state() == READY_STATE_OPEN
-            && self.socket.send_with_str(&chunk_message(pcm)).is_ok()
+            && self
+                .socket
+                .send_with_str(&chunk_message(pcm, commit))
+                .is_ok()
     }
 
     /// Closes the connection. No further event is reported.
@@ -199,7 +241,7 @@ mod tests {
 
     #[test]
     fn url_carries_model_format_vad_and_token() {
-        let url = connection_url("sutkn_abc");
+        let url = connection_url("sutkn_abc", "scribe_v3_live", CommitStrategy::Vad);
         assert!(url.starts_with("wss://api.elevenlabs.io/v1/speech-to-text/realtime?"));
         assert!(url.contains("model_id=scribe_v3_live"));
         assert!(url.contains("audio_format=pcm_16000"));
@@ -210,13 +252,33 @@ mod tests {
 
     #[test]
     fn token_is_percent_encoded() {
-        assert!(connection_url("a b&c").ends_with("&token=a%20b%26c"));
+        assert!(
+            connection_url("a b&c", "scribe_v3_live", CommitStrategy::Vad)
+                .ends_with("&token=a%20b%26c")
+        );
+    }
+
+    #[test]
+    fn url_carries_the_selected_model_and_manual_commit() {
+        let url = connection_url("t", "scribe_v2_realtime", CommitStrategy::Manual);
+        assert!(url.contains("model_id=scribe_v2_realtime&"));
+        assert!(url.contains("commit_strategy=manual&"));
+        assert!(!url.contains("vad_silence_threshold_secs"));
+        assert!(!url.contains("scribe_v3_live"));
+    }
+
+    #[test]
+    fn commit_message_sets_the_flag() {
+        let message: serde_json::Value =
+            serde_json::from_str(&chunk_message(&[0, 0], true)).expect("valid JSON");
+        assert_eq!(message["commit"], true);
+        assert_eq!(COMMIT_SILENCE.len(), 320);
     }
 
     #[test]
     fn chunk_message_has_the_documented_fields() {
         let message: serde_json::Value =
-            serde_json::from_str(&chunk_message(&[1, 2, 3, 4])).expect("valid JSON");
+            serde_json::from_str(&chunk_message(&[1, 2, 3, 4], false)).expect("valid JSON");
         assert_eq!(message["message_type"], "input_audio_chunk");
         assert_eq!(message["audio_base_64"], "AQIDBA==");
         assert_eq!(message["commit"], false);

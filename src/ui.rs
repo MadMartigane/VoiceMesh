@@ -1,5 +1,6 @@
-//! The page: API key, Start/Stop, connection status, level meter, partial and
-//! committed transcripts, and the silence-to-text chrono.
+//! The page: configuration status, API key, Scribe model menu, Start/Stop,
+//! connection status, level meter, partial and committed transcripts, and the
+//! silence-to-text chrono.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -8,9 +9,11 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::config::{self, Config, ConfigSource};
 use crate::mic::{self, Mic};
-use crate::scribe::{ScribeEvent, ScribeSession};
+use crate::scribe::{CommitStrategy, ScribeEvent, ScribeSession};
 use crate::settings;
+use crate::timer::Timeout;
 use crate::token::{self, TokenError};
 
 /// Level (RMS, 0.0 to 1.0) above which a 100 ms chunk counts as speech for the chrono.
@@ -22,6 +25,9 @@ const MAX_BACKLOG: usize = 50;
 /// Samples per chunk sent to Scribe: 100 ms at 16 kHz.
 const CHUNK_SAMPLES: usize = 1_600;
 
+/// How long Stop waits for the `committed_transcript` of the last segment.
+const STOP_TIMEOUT_MS: u32 = 3_000;
+
 /// Where the connection stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Status {
@@ -30,7 +36,11 @@ enum Status {
     GettingToken,
     Connecting,
     WaitingSession,
-    Connected { session_id: String },
+    Connected {
+        session_id: String,
+    },
+    /// Stop was pressed: the last segment is committed, waiting for its text.
+    Stopping,
     Closed(String),
     Failed(String),
 }
@@ -49,6 +59,7 @@ impl Status {
             Self::Connecting => "Connexion à Scribe…".to_owned(),
             Self::WaitingSession => "Connexion ouverte, attente de la session…".to_owned(),
             Self::Connected { session_id } => format!("Connecté (session {session_id})"),
+            Self::Stopping => "Arrêt : validation du dernier segment…".to_owned(),
             Self::Closed(reason) => format!("Connexion fermée : {reason}"),
             Self::Failed(reason) => format!("Erreur : {reason}"),
         }
@@ -65,6 +76,9 @@ struct Notice {
 /// The reactive state of the page.
 #[derive(Clone, Copy)]
 struct UiState {
+    config: RwSignal<Config>,
+    config_source: RwSignal<ConfigSource>,
+    scribe_model: RwSignal<Option<String>>,
     api_key: RwSignal<String>,
     notice: RwSignal<Option<Notice>>,
     testing: RwSignal<bool>,
@@ -78,6 +92,9 @@ struct UiState {
 impl UiState {
     fn new() -> Self {
         Self {
+            config: RwSignal::new(Config::default()),
+            config_source: RwSignal::new(ConfigSource::Loading),
+            scribe_model: RwSignal::new(None),
             api_key: RwSignal::new(settings::load_api_key()),
             notice: RwSignal::new(None),
             testing: RwSignal::new(false),
@@ -87,6 +104,25 @@ impl UiState {
             committed: RwSignal::new(Vec::new()),
             chrono_ms: RwSignal::new(None),
         }
+    }
+
+    /// Applies a freshly loaded configuration and restores the saved choices.
+    fn apply_config(&self, config: Config, source: ConfigSource) {
+        let models = config.scribe_models.iter().map(|model| model.id.as_str());
+        self.scribe_model.set(settings::resolve(
+            settings::load(settings::SCRIBE_MODEL_KEY).as_deref(),
+            models,
+            Some(settings::FALLBACK_SCRIBE_MODEL),
+        ));
+        self.config.set(config);
+        self.config_source.set(source);
+    }
+
+    /// The ElevenLabs key to use: the configuration's, else the one typed in the page.
+    fn effective_api_key(&self) -> String {
+        self.config
+            .with_untracked(|config| config.elevenlabs_api_key.clone())
+            .unwrap_or_else(|| self.api_key.get_untracked())
     }
 
     fn reset_run(&self) {
@@ -108,6 +144,12 @@ struct Session {
     /// 16 kHz samples not yet sent, less than one chunk.
     pending: RefCell<Vec<f32>>,
     last_voice_ms: Cell<Option<f64>>,
+    /// True when Scribe has shown partial text that is not committed yet.
+    uncommitted: Cell<bool>,
+    /// True when the microphone heard something since the last commit.
+    voiced: Cell<bool>,
+    /// The delay of Stop, while it waits for the last `committed_transcript`.
+    stop_timeout: RefCell<Option<Timeout>>,
 }
 
 impl Session {
@@ -120,6 +162,9 @@ impl Session {
             backlog: RefCell::new(VecDeque::new()),
             pending: RefCell::new(Vec::new()),
             last_voice_ms: Cell::new(None),
+            uncommitted: Cell::new(false),
+            voiced: Cell::new(false),
+            stop_timeout: RefCell::new(None),
         })
     }
 
@@ -148,13 +193,32 @@ impl Session {
         }
     }
 
+    /// Releases the microphone only; the socket stays open.
+    fn stop_mic(&self) {
+        if let Some(mic) = self.mic.borrow_mut().take() {
+            mic.stop();
+        }
+    }
+
+    /// Commits what is left of the segment (the samples of the last, incomplete chunk).
+    fn commit_pending(&self) -> bool {
+        let pending: Vec<f32> = self.pending.borrow_mut().drain(..).collect();
+        self.ready.get()
+            && self
+                .scribe
+                .borrow()
+                .as_ref()
+                .is_some_and(|scribe| scribe.send_commit(&mic::to_pcm16(&pending)))
+    }
+
     /// Releases the microphone and the socket. Safe to call twice.
     fn shutdown(&self) {
         self.active.set(false);
         self.ready.set(false);
-        if let Some(mic) = self.mic.borrow_mut().take() {
-            mic.stop();
+        if let Some(timeout) = self.stop_timeout.borrow_mut().take() {
+            timeout.cancel();
         }
+        self.stop_mic();
         if let Some(scribe) = self.scribe.borrow_mut().take() {
             scribe.close();
         }
@@ -186,6 +250,7 @@ fn on_samples(state: UiState, session: &Session, samples: &[f32]) {
         state.level.set(level.min(1.0));
         if level > VOICE_LEVEL {
             session.last_voice_ms.set(Some(now_ms()));
+            session.voiced.set(true);
         }
         session.push_audio(mic::to_pcm16(&chunk));
     }
@@ -202,16 +267,25 @@ fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
             state.status.set(Status::Connected { session_id });
             session.mark_ready();
         }
-        ScribeEvent::Partial { text } => state.partial.set(text),
+        ScribeEvent::Partial { text } => {
+            session.uncommitted.set(!text.trim().is_empty());
+            state.partial.set(text);
+        }
         ScribeEvent::Committed { text } => {
+            session.uncommitted.set(false);
+            session.voiced.set(false);
             state.partial.set(String::new());
-            if text.trim().is_empty() {
-                return;
+            let stopping = state.status.get_untracked() == Status::Stopping;
+            if !text.trim().is_empty() {
+                if let Some(last_voice) = session.last_voice_ms.take() {
+                    state.chrono_ms.set(Some(elapsed_ms(last_voice, now_ms())));
+                }
+                state.committed.update(|lines| lines.push(text));
             }
-            if let Some(last_voice) = session.last_voice_ms.take() {
-                state.chrono_ms.set(Some(elapsed_ms(last_voice, now_ms())));
+            if stopping {
+                state.status.set(Status::Idle);
+                session.shutdown_later();
             }
-            state.committed.update(|lines| lines.push(text));
         }
         ScribeEvent::ServerError { kind, message } => {
             state
@@ -227,7 +301,9 @@ fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
             session.shutdown_later();
         }
         ScribeEvent::Closed { code, reason } => {
-            if !matches!(state.status.get_untracked(), Status::Failed(_)) {
+            if state.status.get_untracked() == Status::Stopping {
+                state.status.set(Status::Idle);
+            } else if !matches!(state.status.get_untracked(), Status::Failed(_)) {
                 let detail = if reason.is_empty() {
                     format!("code {code}")
                 } else {
@@ -272,7 +348,7 @@ async fn start_session(state: UiState, session: Rc<Session>) {
     }
 
     state.status.set(Status::GettingToken);
-    let fetched = token::fetch_single_use_token(&state.api_key.get_untracked()).await;
+    let fetched = token::fetch_single_use_token(&state.effective_api_key()).await;
     if !session.active.get() {
         return;
     }
@@ -282,8 +358,12 @@ async fn start_session(state: UiState, session: Rc<Session>) {
     };
 
     state.status.set(Status::Connecting);
+    let model_id = state
+        .scribe_model
+        .get_untracked()
+        .unwrap_or_else(|| settings::FALLBACK_SCRIBE_MODEL.to_owned());
     let weak = Rc::downgrade(&session);
-    match ScribeSession::connect(&token, move |event| {
+    match ScribeSession::connect(&token, &model_id, CommitStrategy::Vad, move |event| {
         if let Some(session) = weak.upgrade() {
             on_scribe_event(state, &session, event);
         }
@@ -298,12 +378,42 @@ fn fail(state: UiState, session: &Session, reason: String) {
     state.status.set(Status::Failed(reason));
 }
 
+/// Stop: commits the last segment and waits for its text (at most
+/// `STOP_TIMEOUT_MS`), then closes the microphone and the socket. Without
+/// uncommitted text, or before the session is ready, it closes at once.
+fn stop_session(state: UiState, session: &Rc<Session>) {
+    session.stop_mic();
+    state.level.set(0.0);
+    let needs_commit = session.uncommitted.get() || session.voiced.get();
+    if !needs_commit || !session.commit_pending() {
+        session.shutdown();
+        state.partial.set(String::new());
+        state.status.set(Status::Idle);
+        return;
+    }
+    state.status.set(Status::Stopping);
+    let weak = Rc::downgrade(session);
+    let timeout = Timeout::new(STOP_TIMEOUT_MS, move || {
+        if let Some(session) = weak.upgrade()
+            && session.active.get()
+        {
+            session.stop_timeout.borrow_mut().take();
+            session.shutdown();
+            state.partial.set(String::new());
+            state.status.set(Status::Failed(
+                "arrêt : le dernier segment n'a pas été validé à temps (délai dépassé)".to_owned(),
+            ));
+        }
+    });
+    *session.stop_timeout.borrow_mut() = timeout;
+}
+
 /// Asks for a token to check the key, and shows the truncated token.
 async fn test_key(state: UiState) {
     state.testing.set(true);
     state.notice.set(None);
     settings::save_api_key(&state.api_key.get_untracked());
-    let notice = match token::fetch_single_use_token(&state.api_key.get_untracked()).await {
+    let notice = match token::fetch_single_use_token(&state.effective_api_key()).await {
         Ok(token) => Notice {
             ok: true,
             text: format!("Clé valide. Jeton reçu : {}", token::truncate_token(&token)),
@@ -326,6 +436,10 @@ async fn test_key(state: UiState) {
 pub fn App() -> impl IntoView {
     let state = UiState::new();
     let current: Rc<RefCell<Option<Rc<Session>>>> = Rc::default();
+    spawn_local(async move {
+        let (config, source) = config::load().await;
+        state.apply_config(config, source);
+    });
 
     let on_save = move |_| {
         settings::save_api_key(&state.api_key.get_untracked());
@@ -353,26 +467,76 @@ pub fn App() -> impl IntoView {
 
     let stop_current = Rc::clone(&current);
     let on_stop = move |_| {
-        if let Some(session) = stop_current.borrow_mut().take() {
-            session.shutdown();
+        if state.status.get_untracked() == Status::Stopping {
+            return;
         }
-        state.level.set(0.0);
-        state.partial.set(String::new());
-        state.status.set(Status::Idle);
+        match stop_current.borrow().as_ref() {
+            Some(session) => stop_session(state, session),
+            None => state.status.set(Status::Idle),
+        }
+    };
+    let on_scribe_model = move |event| {
+        let id = event_target_value(&event);
+        settings::save(settings::SCRIBE_MODEL_KEY, &id);
+        state.scribe_model.set(Some(id));
+    };
+    let key_from_config = move || {
+        state
+            .config
+            .with(|config| config.elevenlabs_api_key.is_some())
     };
 
     view! {
         <main class="app">
             <h1>"VoiceMesh"</h1>
-            <p class="subtitle">"Jalon 1 : du micro à Scribe v3 Live, avec la transcription à l'écran."</p>
+            <p class="subtitle">"Jalon 2 : du micro à Scribe, puis au LLM, et la réponse lue à voix haute."</p>
+
+            <section class="panel">
+                <h2>"Configuration"</h2>
+                <p class="hint">
+                    {move || match state.config_source.get() {
+                        ConfigSource::Loading => "Lecture de local/config.local.json…".to_owned(),
+                        ConfigSource::File => "Configuration lue depuis local/config.local.json.".to_owned(),
+                        ConfigSource::Missing => "Pas de local/config.local.json : copie local/config.example.json et remplis-le (voir README).".to_owned(),
+                        ConfigSource::Invalid(error) => format!("local/config.local.json ignoré : {error}"),
+                    }}
+                </p>
+                <label class="select">
+                    "Modèle Scribe"
+                    <select
+                        on:change=on_scribe_model
+                        disabled=move || state.config.with(|config| config.scribe_models.is_empty())
+                    >
+                        {move || {
+                            let selected = state.scribe_model.get();
+                            state
+                                .config
+                                .get()
+                                .scribe_models
+                                .into_iter()
+                                .map(|model| {
+                                    let label = if model.label.is_empty() { model.id.clone() } else { model.label.clone() };
+                                    let is_selected = selected.as_deref() == Some(model.id.as_str());
+                                    view! { <option value=model.id selected=is_selected>{label}</option> }
+                                })
+                                .collect_view()
+                        }}
+                    </select>
+                </label>
+                <p class="hint">"Un changement de modèle pendant une session s'applique à la session suivante."</p>
+            </section>
 
             <section class="panel">
                 <h2>"Clé ElevenLabs"</h2>
+                <p class="hint" class:hidden=move || !key_from_config()>
+                    "La clé vient de local/config.local.json ; le champ ci-dessous n'est pas utilisé."
+                </p>
                 <input
                     type="password"
                     autocomplete="off"
                     spellcheck="false"
                     placeholder="Colle ta clé API ElevenLabs"
+                    disabled=key_from_config
                     prop:value=move || state.api_key.get()
                     on:input=move |event| state.api_key.set(event_target_value(&event))
                 />
@@ -387,7 +551,7 @@ pub fn App() -> impl IntoView {
                     </button>
                 </div>
                 <p class="hint">
-                    "Pour ce jalon, la clé est gardée en clair dans le stockage local de ce navigateur ; le chiffrement viendra avec la page d'admin."
+                    "Sans clé dans la config, la clé saisie ici est gardée en clair dans le stockage local de ce navigateur ; le chiffrement viendra avec la page d'admin."
                 </p>
                 <p
                     role="status"
@@ -412,7 +576,10 @@ pub fn App() -> impl IntoView {
                     </button>
                     <button
                         type="button"
-                        disabled=move || !state.status.get().is_active()
+                        disabled=move || {
+                            let status = state.status.get();
+                            !status.is_active() || status == Status::Stopping
+                        }
                         on:click=on_stop
                     >
                         "Arrêter"

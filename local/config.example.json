@@ -1,0 +1,44 @@
+{
+  "elevenlabs": {
+    "api_key": null
+  },
+  "llm": {
+    "timeout_secs": 30,
+    "engines": [
+      {
+        "id": "exemple-distant",
+        "label": "Exemple : API distante (à remplacer)",
+        "base_url": "https://api.fournisseur.example/v1",
+        "model": "nom-du-modele",
+        "api_key": null
+      },
+      {
+        "id": "exemple-local",
+        "label": "Exemple : serveur local compatible OpenAI (à remplacer)",
+        "base_url": "http://localhost:11434/v1",
+        "model": "nom-du-modele-local",
+        "api_key": null
+      }
+    ]
+  },
+  "scribe": {
+    "models": [
+      { "id": "scribe_v3_live", "label": "Scribe v3 Live" },
+      { "id": "scribe_v2_realtime", "label": "Scribe v2 Realtime" }
+    ]
+  },
+  "tts": {
+    "base_url": "/pocket-tts",
+    "voices": [
+      { "id": "estelle", "label": "Estelle", "language": "fr" },
+      { "id": "alba", "label": "Alba", "language": "en" },
+      { "id": "marius", "label": "Marius", "language": "en" },
+      { "id": "lola", "label": "Lola", "language": "es" },
+      { "id": "giovanni", "label": "Giovanni", "language": "it" }
+    ]
+  },
+  "turn": {
+    "vad_model": "local/models/silero_vad_16k_op15.onnx",
+    "smart_turn_model": "local/models/smart-turn-v3.2-gpu.onnx"
+  }
+}
