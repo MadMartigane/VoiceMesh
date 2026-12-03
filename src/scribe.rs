@@ -140,12 +140,15 @@ impl ScribeSession {
 
         let handler = Rc::clone(&on_event);
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-            if let Some(event) = event
-                .data()
-                .as_string()
-                .and_then(|raw| parse_server_message(&raw))
-            {
-                handler(event);
+            let raw = event.data().as_string();
+            match raw.as_deref().and_then(parse_server_message) {
+                Some(event) => handler(event),
+                // Frames the page does not use are ignored; debug builds leave a trace.
+                None if cfg!(debug_assertions) => web_sys::console::debug_2(
+                    &"scribe : trame ignorée".into(),
+                    &raw.unwrap_or_else(|| "(non textuelle)".to_owned()).into(),
+                ),
+                None => {}
             }
         });
 
