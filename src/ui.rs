@@ -980,7 +980,7 @@ pub fn App() -> impl IntoView {
                     </select>
                 </label>
                 <label class="select">
-                    "Langue des voix"
+                    "Voix par langue d'origine"
                     <select on:change=on_voice_language>
                         {move || {
                             let mut items: Vec<(String, String)> = state.config.with(|config| {
@@ -1040,7 +1040,7 @@ pub fn App() -> impl IntoView {
                     }}
                 </p>
                 <p class="hint">
-                    "Le moteur LLM et la voix changent tout de suite (la phrase en cours garde sa voix). Un changement de modèle Scribe ou de fin de tour s'applique à la session suivante."
+                    "Le moteur LLM et la voix changent tout de suite (la phrase en cours garde sa voix). Un changement de modèle Scribe ou de fin de tour s'applique à la session suivante. Le filtre trie les voix par langue d'origine du locuteur : la langue parlée reste celle du modèle lancé par « pocket-tts serve --language »."
                 </p>
             </section>
 

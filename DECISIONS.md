@@ -63,7 +63,7 @@ Points marked **(Mad to confirm)** were left open by `JALON_2.md` and decided by
 
 ### D-2026-12-03-15. Voice list in the configuration, filtered by language (Mad to confirm)
 
-- **Decision.** The voices come from `tts.voices` in the config, or a built-in list of the Pocket TTS catalogue (estelle first, French). Each voice has a language (the speaker's own); the language menu lists French first, then the others, then "Toutes les langues". A voice change applies at the next sentence. Pocket TTS loads one language model at a time, so with `--language french` every voice speaks French with its own timbre; the language filter only sorts the voices by the speaker's language.
+- **Decision.** The voices come from `tts.voices` in the config, or a built-in list of the Pocket TTS catalogue (estelle first, French). Each voice has a language (the speaker's own); the language menu lists French first, then the others, then "Toutes les langues". A voice change applies at the next sentence. Pocket TTS loads one language model at a time, so with `--language french` every voice speaks French with its own timbre; the language filter only sorts the voices by the speaker's language. The menu is therefore labelled « Voix par langue d'origine », with a hint that the spoken language is the server's `--language` (review of PR #3).
 - **Why.** `pocket-tts serve` has no endpoint that lists voices (checked in its source on 2026-12-03).
 - **Source.** `src/config.rs`, `src/settings.rs`.
 
