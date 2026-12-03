@@ -2,6 +2,7 @@
 //! partial and committed transcripts on screen. No LLM and no TTS yet.
 
 mod mic;
+mod resample;
 mod scribe;
 mod settings;
 mod token;

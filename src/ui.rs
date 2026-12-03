@@ -19,6 +19,9 @@ const VOICE_LEVEL: f32 = 0.02;
 /// Audio chunks kept while the session starts (50 chunks = 5 s).
 const MAX_BACKLOG: usize = 50;
 
+/// Samples per chunk sent to Scribe: 100 ms at 16 kHz.
+const CHUNK_SAMPLES: usize = 1_600;
+
 /// Where the connection stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Status {
@@ -102,6 +105,8 @@ struct Session {
     mic: RefCell<Option<Mic>>,
     scribe: RefCell<Option<ScribeSession>>,
     backlog: RefCell<VecDeque<Vec<u8>>>,
+    /// 16 kHz samples not yet sent, less than one chunk.
+    pending: RefCell<Vec<f32>>,
     last_voice_ms: Cell<Option<f64>>,
 }
 
@@ -113,6 +118,7 @@ impl Session {
             mic: RefCell::new(None),
             scribe: RefCell::new(None),
             backlog: RefCell::new(VecDeque::new()),
+            pending: RefCell::new(Vec::new()),
             last_voice_ms: Cell::new(None),
         })
     }
@@ -153,6 +159,7 @@ impl Session {
             scribe.close();
         }
         self.backlog.borrow_mut().clear();
+        self.pending.borrow_mut().clear();
     }
 
     /// Shuts down once the current JavaScript callback has returned: a browser
@@ -169,14 +176,19 @@ fn now_ms() -> f64 {
         .map_or(0.0, |performance| performance.now())
 }
 
-/// Handles one PCM chunk from the microphone.
-fn on_chunk(state: UiState, session: &Session, chunk: Vec<u8>) {
-    let level = mic::rms_level(&chunk);
-    state.level.set(level.min(1.0));
-    if level > VOICE_LEVEL {
-        session.last_voice_ms.set(Some(now_ms()));
+/// Handles 16 kHz samples from the microphone: groups them into 100 ms chunks.
+fn on_samples(state: UiState, session: &Session, samples: &[f32]) {
+    let mut pending = session.pending.borrow_mut();
+    pending.extend_from_slice(samples);
+    while pending.len() >= CHUNK_SAMPLES {
+        let chunk: Vec<f32> = pending.drain(..CHUNK_SAMPLES).collect();
+        let level = mic::rms_level(&chunk);
+        state.level.set(level.min(1.0));
+        if level > VOICE_LEVEL {
+            session.last_voice_ms.set(Some(now_ms()));
+        }
+        session.push_audio(mic::to_pcm16(&chunk));
     }
-    session.push_audio(chunk);
 }
 
 /// Handles one event from Scribe.
@@ -242,9 +254,9 @@ async fn start_session(state: UiState, session: Rc<Session>) {
     state.status.set(Status::OpeningMic);
 
     let weak = Rc::downgrade(&session);
-    let opened = Mic::open(move |chunk| {
+    let opened = Mic::open(move |samples| {
         if let Some(session) = weak.upgrade() {
-            on_chunk(state, &session, chunk);
+            on_samples(state, &session, &samples);
         }
     })
     .await;
