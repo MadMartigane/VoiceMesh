@@ -28,7 +28,7 @@ Source : appel vocal du 3 déc. 2026 (8 h 35 – 9 h 00, heure de Paris) et rech
 | Couche LLM | **API compatible OpenAI + clé API**, saisie et stockée comme les autres clés via la page d'admin. **Provider et modèle volontairement non choisis à ce stade** (report décidé par Mad le 3 déc. 2026, hors phase de brief fonctionnel) |
 | **Clés API (Scribe + LLM)** | **Stockées dans le navigateur, via une page d'admin intégrée à l'app WASM, chiffrées au repos ; pas de serveur Rust local pour les clés** (décision du 3 déc. 2026) |
 | **Transport audio** | **Flux continu de type WebSocket entre le navigateur et Scribe, pas de WebRTC** (décision du 3 déc. 2026 ; raison : le plus simple techniquement, POC d'abord, on itérera ensuite) |
-| **TTS (texte → voix)** | **ElevenLabs Eleven v4 Turbo, même clé API que Scribe** (décision du 3 déc. 2026) |
+| **TTS (texte → voix)** | **ElevenLabs Eleven v4 Turbo, même clé API que Scribe** (décision du 3 déc. 2026). **Mise à jour jalon 2 : Kyutai Pocket TTS en serveur local sur la machine de Mad** (point rouvert par `JALON_2.md`, consigne de Mad du 3 déc. 2026 ; voir `DECISIONS.md`) |
 | **Périmètre de l'app navigateur** | **Boucle de conversation complète dans le navigateur : capture micro, détection de parole, envoi au LLM par l'API compatible OpenAI, réception de la réponse, lecture en TTS. Le LLM ne déclenche aucune action en coulisse : pas un vrai agent, juste un interlocuteur conversationnel pour le POC** (décision du 3 déc. 2026) |
 | **Fin de tour** | **Envoi automatique : détection du silence, délai de grâce d'environ 300 ms où l'on peut encore reprendre, sous-titre en direct de ce qui va partir. Barge-in : si l'utilisateur parle pendant la réponse TTS, la voix se coupe immédiatement, sans finir sa phrase** (décision du 3 déc. 2026) |
 | **Critère de réussite du POC** | **Ressenti humain : la conversation paraît-elle naturelle ? Pas d'objectif chiffré de latence. Le chrono à l'écran du jalon 1 (du silence à l'arrivée du texte) suffit pour l'instant ; une mesure de bout en bout jusqu'au premier son pourra être ajoutée si le ressenti n'est pas bon** (décision du 3 déc. 2026) |
@@ -50,6 +50,8 @@ Restent côté audio : c'est quoi, dis-moi, raconte.
 - Conséquence : l'app reste 100 % WASM côté client, comme coach-tools ; le navigateur appelle directement Scribe et le LLM.
 
 ## Décision TTS (3 déc. 2026)
+> Mise à jour jalon 2 (3 déc. 2026) : `JALON_2.md` a rouvert ce choix ; le jalon 2 lit les réponses avec **Kyutai Pocket TTS** (`pocket-tts serve`, modèle français, voix du catalogue), en local sur la machine de Mad. Le texte ci-dessous reste comme trace de la décision initiale.
+
 Choix pour le POC : **ElevenLabs Eleven v4 Turbo**, avec la même clé API que Scribe v3 Live ([tarifs](https://elevenlabs.io/pricing/api), [modèles](https://elevenlabs.io/docs/overview/models)).
 - Prix : 0,04 $ les 1 000 caractères, soit environ 0,04 $ par minute de voix.
 - Latence : environ 100 ms en médiane (chiffre éditeur).
@@ -82,6 +84,7 @@ Reporté volontairement (pas une question ouverte de cette phase) : provider et 
 Aucun point ouvert au 3 déc. 2026 : le brief est prêt pour validation par Mad.
 
 ## Historique
+- 2026-12-03 : jalon 2 : boucle micro → Scribe → LLM → TTS en place ; fin de tour et barge-in par un VAD local (Silero) et Pipecat Smart Turn v3 dans le WASM, VAD de Scribe en repli ; TTS passé à Kyutai Pocket TTS en local ; endpoints et clés dans un fichier de config local non versionné.
 - 2026-12-03 : structure du projet fixée (Leptos + Trunk, un seul crate pour le jalon 1, seul JS : worklet PCM) ; dernier point ouvert fermé.
 - 2026-12-03 : couche de passage de main retirée du POC, tout part directement au LLM (simplification) ; point retiré des questions ouvertes.
 - 2026-12-03 : principe d'autonomie complété : point bloquant tranché par un sous-agent avec tout le contexte ; erreurs permises et attendues (POC).
