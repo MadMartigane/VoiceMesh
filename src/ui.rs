@@ -1,6 +1,6 @@
-//! The page: configuration status, API key, Scribe model menu, Start/Stop,
-//! connection status, level meter, partial and committed transcripts, and the
-//! silence-to-text chrono.
+//! The page: configuration status, menus (LLM engine, Scribe model, TTS
+//! voice), API key, Start/Stop, connection status, level meter, the live
+//! subtitle, the conversation, and the silence-to-text chrono.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -10,11 +10,14 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::config::{self, Config, ConfigSource};
+use crate::conversation::{Conversation, ConversationSignals, TurnRequest, Who};
+use crate::llm;
 use crate::mic::{self, Mic};
 use crate::scribe::{CommitStrategy, ScribeEvent, ScribeSession};
 use crate::settings;
 use crate::timer::Timeout;
 use crate::token::{self, TokenError};
+use crate::tts::{Player, Speaker};
 
 /// Level (RMS, 0.0 to 1.0) above which a 100 ms chunk counts as speech for the chrono.
 const VOICE_LEVEL: f32 = 0.02;
@@ -79,13 +82,16 @@ struct UiState {
     config: RwSignal<Config>,
     config_source: RwSignal<ConfigSource>,
     scribe_model: RwSignal<Option<String>>,
+    llm_engine: RwSignal<Option<String>>,
+    voice_language: RwSignal<String>,
+    voice: RwSignal<Option<String>>,
     api_key: RwSignal<String>,
     notice: RwSignal<Option<Notice>>,
     testing: RwSignal<bool>,
     status: RwSignal<Status>,
     level: RwSignal<f32>,
     partial: RwSignal<String>,
-    committed: RwSignal<Vec<String>>,
+    conversation: ConversationSignals,
     chrono_ms: RwSignal<Option<u32>>,
 }
 
@@ -95,13 +101,16 @@ impl UiState {
             config: RwSignal::new(Config::default()),
             config_source: RwSignal::new(ConfigSource::Loading),
             scribe_model: RwSignal::new(None),
+            llm_engine: RwSignal::new(None),
+            voice_language: RwSignal::new(settings::PREFERRED_LANGUAGE.to_owned()),
+            voice: RwSignal::new(None),
             api_key: RwSignal::new(settings::load_api_key()),
             notice: RwSignal::new(None),
             testing: RwSignal::new(false),
             status: RwSignal::new(Status::Idle),
             level: RwSignal::new(0.0),
             partial: RwSignal::new(String::new()),
-            committed: RwSignal::new(Vec::new()),
+            conversation: ConversationSignals::new(),
             chrono_ms: RwSignal::new(None),
         }
     }
@@ -114,6 +123,22 @@ impl UiState {
             models,
             Some(settings::FALLBACK_SCRIBE_MODEL),
         ));
+        let engines = config.llm_engines.iter().map(|engine| engine.id.as_str());
+        self.llm_engine.set(settings::resolve(
+            settings::load(settings::LLM_ENGINE_KEY).as_deref(),
+            engines,
+            None,
+        ));
+        let language = settings::resolve_language(
+            settings::load(settings::TTS_LANGUAGE_KEY).as_deref(),
+            &config.voices,
+        );
+        self.voice.set(resolve_voice(
+            &config,
+            &language,
+            settings::load(settings::TTS_VOICE_KEY).as_deref(),
+        ));
+        self.voice_language.set(language);
         self.config.set(config);
         self.config_source.set(source);
     }
@@ -125,17 +150,43 @@ impl UiState {
             .unwrap_or_else(|| self.api_key.get_untracked())
     }
 
+    /// What the next LLM turn needs: the selected engine and the configured prompt.
+    fn turn_request(&self) -> TurnRequest {
+        self.config.with_untracked(|config| {
+            let selected = self.llm_engine.get_untracked();
+            TurnRequest {
+                engine: config
+                    .llm_engines
+                    .iter()
+                    .find(|engine| Some(&engine.id) == selected.as_ref())
+                    .cloned(),
+                system_prompt: config
+                    .system_prompt
+                    .clone()
+                    .unwrap_or_else(|| llm::DEFAULT_SYSTEM_PROMPT.to_owned()),
+                timeout_secs: config.llm_timeout_secs,
+            }
+        })
+    }
+
     fn reset_run(&self) {
         self.level.set(0.0);
         self.partial.set(String::new());
-        self.committed.set(Vec::new());
         self.chrono_ms.set(None);
     }
+}
+
+/// The voice to select in `language`: the saved one if still listed, else the
+/// first voice of that language.
+fn resolve_voice(config: &Config, language: &str, saved: Option<&str>) -> Option<String> {
+    let voices = settings::filter_voices(&config.voices, language);
+    settings::resolve(saved, voices.iter().map(|voice| voice.id.as_str()), None)
 }
 
 /// Everything a running session owns. Browser handles live here, outside the
 /// signals, because they are not thread-safe.
 struct Session {
+    conversation: Rc<Conversation>,
     active: Cell<bool>,
     ready: Cell<bool>,
     mic: RefCell<Option<Mic>>,
@@ -153,8 +204,9 @@ struct Session {
 }
 
 impl Session {
-    fn new() -> Rc<Self> {
+    fn new(conversation: Rc<Conversation>) -> Rc<Self> {
         Rc::new(Self {
+            conversation,
             active: Cell::new(true),
             ready: Cell::new(false),
             mic: RefCell::new(None),
@@ -268,7 +320,12 @@ fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
             session.mark_ready();
         }
         ScribeEvent::Partial { text } => {
-            session.uncommitted.set(!text.trim().is_empty());
+            let speaking = !text.trim().is_empty();
+            session.uncommitted.set(speaking);
+            // Barge-in with Scribe's VAD: the user speaks again during a reply.
+            if speaking && session.conversation.is_busy() {
+                session.conversation.interrupt();
+            }
             state.partial.set(text);
         }
         ScribeEvent::Committed { text } => {
@@ -280,7 +337,7 @@ fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
                 if let Some(last_voice) = session.last_voice_ms.take() {
                     state.chrono_ms.set(Some(elapsed_ms(last_voice, now_ms())));
                 }
-                state.committed.update(|lines| lines.push(text));
+                session.conversation.user_said(text, state.turn_request());
             }
             if stopping {
                 state.status.set(Status::Idle);
@@ -431,15 +488,72 @@ async fn test_key(state: UiState) {
     state.testing.set(false);
 }
 
+/// Creates the TTS speaker on the first Start (a user gesture), or resumes it.
+fn ensure_speaker(state: UiState, conversation: &Rc<Conversation>) {
+    if let Some(speaker) = conversation.speaker() {
+        speaker.player().resume();
+        return;
+    }
+    let Some(player) = Player::new() else {
+        state.conversation.lines.update(|lines| {
+            lines.push(crate::conversation::Line {
+                who: Who::Error,
+                text: "Sortie audio indisponible : les réponses ne seront pas lues.".to_owned(),
+                detail: String::new(),
+            });
+        });
+        return;
+    };
+    let speaker = Speaker::new(player);
+    speaker.set_engine(
+        &state
+            .config
+            .with_untracked(|config| config.tts_base_url.clone()),
+    );
+    speaker.set_voice(state.voice.get_untracked());
+    let lines = state.conversation.lines;
+    speaker.set_on_error(move |message| {
+        lines.update(|lines| {
+            lines.push(crate::conversation::Line {
+                who: Who::Error,
+                text: message,
+                detail: String::new(),
+            });
+        });
+    });
+    conversation.set_speaker(speaker);
+}
+
+/// An `<option>` list from `(value, label)` pairs, with `selected` marked.
+fn options(items: Vec<(String, String)>, selected: Option<String>) -> impl IntoView {
+    items
+        .into_iter()
+        .map(|(value, label)| {
+            let is_selected = selected.as_deref() == Some(value.as_str());
+            view! { <option value=value selected=is_selected>{label}</option> }
+        })
+        .collect_view()
+}
+
 /// The whole page.
 #[component]
 pub fn App() -> impl IntoView {
     let state = UiState::new();
     let current: Rc<RefCell<Option<Rc<Session>>>> = Rc::default();
-    spawn_local(async move {
-        let (config, source) = config::load().await;
-        state.apply_config(config, source);
-    });
+    let conversation = Conversation::new(state.conversation);
+    {
+        let conversation = Rc::clone(&conversation);
+        spawn_local(async move {
+            let (config, source) = config::load().await;
+            if let Some(speaker) = conversation.speaker() {
+                speaker.set_engine(&config.tts_base_url);
+            }
+            state.apply_config(config, source);
+            if let Some(speaker) = conversation.speaker() {
+                speaker.set_voice(state.voice.get_untracked());
+            }
+        });
+    }
 
     let on_save = move |_| {
         settings::save_api_key(&state.api_key.get_untracked());
@@ -453,12 +567,16 @@ pub fn App() -> impl IntoView {
     };
 
     let start_current = Rc::clone(&current);
+    let start_conversation = Rc::clone(&conversation);
     let on_start = move |_| {
         if state.status.get_untracked().is_active() {
             return;
         }
         settings::save_api_key(&state.api_key.get_untracked());
-        let session = Session::new();
+        // Inside the click: the browser only starts audio after a user gesture.
+        ensure_speaker(state, &start_conversation);
+        start_conversation.reset();
+        let session = Session::new(Rc::clone(&start_conversation));
         if let Some(previous) = start_current.borrow_mut().replace(Rc::clone(&session)) {
             previous.shutdown();
         }
@@ -466,13 +584,18 @@ pub fn App() -> impl IntoView {
     };
 
     let stop_current = Rc::clone(&current);
+    let stop_conversation = Rc::clone(&conversation);
     let on_stop = move |_| {
+        // Stop during a reply cuts the sound and abandons the request.
+        stop_conversation.interrupt();
         if state.status.get_untracked() == Status::Stopping {
             return;
         }
         match stop_current.borrow().as_ref() {
-            Some(session) => stop_session(state, session),
-            None => state.status.set(Status::Idle),
+            Some(session) if state.status.get_untracked().is_active() => {
+                stop_session(state, session);
+            }
+            _ => {}
         }
     };
     let on_scribe_model = move |event| {
@@ -480,10 +603,46 @@ pub fn App() -> impl IntoView {
         settings::save(settings::SCRIBE_MODEL_KEY, &id);
         state.scribe_model.set(Some(id));
     };
+    let on_llm_engine = move |event| {
+        let id = event_target_value(&event);
+        settings::save(settings::LLM_ENGINE_KEY, &id);
+        state.llm_engine.set(Some(id));
+    };
+    let language_conversation = Rc::clone(&conversation);
+    let on_voice_language = move |event| {
+        let language = event_target_value(&event);
+        settings::save(settings::TTS_LANGUAGE_KEY, &language);
+        let voice = state.config.with_untracked(|config| {
+            resolve_voice(config, &language, state.voice.get_untracked().as_deref())
+        });
+        if let Some(speaker) = language_conversation.speaker() {
+            speaker.set_voice(voice.clone());
+        }
+        if let Some(id) = voice.as_deref() {
+            settings::save(settings::TTS_VOICE_KEY, id);
+        }
+        state.voice.set(voice);
+        state.voice_language.set(language);
+    };
+    let voice_conversation = Rc::clone(&conversation);
+    let on_voice = move |event| {
+        let id = event_target_value(&event);
+        settings::save(settings::TTS_VOICE_KEY, &id);
+        // The sentence being read keeps its voice; the next one takes the new voice.
+        if let Some(speaker) = voice_conversation.speaker() {
+            speaker.set_voice(Some(id.clone()));
+        }
+        state.voice.set(Some(id));
+    };
     let key_from_config = move || {
         state
             .config
             .with(|config| config.elevenlabs_api_key.is_some())
+    };
+    let stop_disabled = move || {
+        let status = state.status.get();
+        let session_stoppable = status.is_active() && status != Status::Stopping;
+        !session_stoppable && !state.conversation.busy.get()
     };
 
     view! {
@@ -502,28 +661,91 @@ pub fn App() -> impl IntoView {
                     }}
                 </p>
                 <label class="select">
+                    "Moteur LLM"
+                    <select
+                        on:change=on_llm_engine
+                        disabled=move || state.config.with(|config| config.llm_engines.is_empty())
+                    >
+                        {move || {
+                            let items = state.config.with(|config| {
+                                config
+                                    .llm_engines
+                                    .iter()
+                                    .map(|engine| (engine.id.clone(), format!("{} ({})", engine.display_label(), engine.model)))
+                                    .collect::<Vec<_>>()
+                            });
+                            if items.is_empty() {
+                                view! { <option>"Aucun moteur configuré"</option> }.into_any()
+                            } else {
+                                options(items, state.llm_engine.get()).into_any()
+                            }
+                        }}
+                    </select>
+                </label>
+                <label class="select">
                     "Modèle Scribe"
                     <select
                         on:change=on_scribe_model
                         disabled=move || state.config.with(|config| config.scribe_models.is_empty())
                     >
                         {move || {
-                            let selected = state.scribe_model.get();
-                            state
-                                .config
-                                .get()
-                                .scribe_models
-                                .into_iter()
-                                .map(|model| {
-                                    let label = if model.label.is_empty() { model.id.clone() } else { model.label.clone() };
-                                    let is_selected = selected.as_deref() == Some(model.id.as_str());
-                                    view! { <option value=model.id selected=is_selected>{label}</option> }
-                                })
-                                .collect_view()
+                            let items = state.config.with(|config| {
+                                config
+                                    .scribe_models
+                                    .iter()
+                                    .map(|model| {
+                                        let label = if model.label.is_empty() { model.id.clone() } else { model.label.clone() };
+                                        (model.id.clone(), label)
+                                    })
+                                    .collect::<Vec<_>>()
+                            });
+                            options(items, state.scribe_model.get())
                         }}
                     </select>
                 </label>
-                <p class="hint">"Un changement de modèle pendant une session s'applique à la session suivante."</p>
+                <label class="select">
+                    "Langue des voix"
+                    <select on:change=on_voice_language>
+                        {move || {
+                            let mut items: Vec<(String, String)> = state.config.with(|config| {
+                                settings::voice_languages(&config.voices)
+                                    .into_iter()
+                                    .map(|code| (code.clone(), settings::language_label(&code)))
+                                    .collect()
+                            });
+                            items.push((settings::ALL_LANGUAGES.to_owned(), settings::language_label(settings::ALL_LANGUAGES)));
+                            options(items, Some(state.voice_language.get()))
+                        }}
+                    </select>
+                </label>
+                <label class="select">
+                    "Voix TTS"
+                    <select
+                        on:change=on_voice
+                        disabled=move || state.voice.get().is_none()
+                    >
+                        {move || {
+                            let language = state.voice_language.get();
+                            let items: Vec<(String, String)> = state.config.with(|config| {
+                                settings::filter_voices(&config.voices, &language)
+                                    .into_iter()
+                                    .map(|voice| {
+                                        let name = if voice.label.is_empty() { voice.id.clone() } else { voice.label.clone() };
+                                        (voice.id, format!("{name} ({})", voice.language))
+                                    })
+                                    .collect()
+                            });
+                            if items.is_empty() {
+                                view! { <option>"Aucune voix"</option> }.into_any()
+                            } else {
+                                options(items, state.voice.get()).into_any()
+                            }
+                        }}
+                    </select>
+                </label>
+                <p class="hint">
+                    "Le moteur LLM et la voix changent tout de suite (la phrase en cours garde sa voix). Un changement de modèle Scribe s'applique à la session suivante."
+                </p>
             </section>
 
             <section class="panel">
@@ -574,14 +796,7 @@ pub fn App() -> impl IntoView {
                     >
                         "Démarrer"
                     </button>
-                    <button
-                        type="button"
-                        disabled=move || {
-                            let status = state.status.get();
-                            !status.is_active() || status == Status::Stopping
-                        }
-                        on:click=on_stop
-                    >
+                    <button type="button" disabled=stop_disabled on:click=on_stop>
                         "Arrêter"
                     </button>
                 </div>
@@ -600,13 +815,29 @@ pub fn App() -> impl IntoView {
                 <ul class="committed">
                     {move || {
                         state
-                            .committed
+                            .conversation
+                            .lines
                             .get()
                             .into_iter()
-                            .map(|text| view! { <li>{text}</li> })
+                            .map(|line| {
+                                let (class, who) = match line.who {
+                                    Who::User => ("user", "Toi".to_owned()),
+                                    Who::Assistant => ("assistant", format!("LLM ({})", line.detail)),
+                                    Who::Error => ("error", "Erreur".to_owned()),
+                                };
+                                view! {
+                                    <li class=class>
+                                        <span class="who">{who}" : "</span>
+                                        {line.text}
+                                    </li>
+                                }
+                            })
                             .collect_view()
                     }}
                 </ul>
+                <p class="hint" class:hidden=move || !state.conversation.thinking.get()>
+                    "Le LLM répond…"
+                </p>
                 <p class="chrono">
                     {move || match state.chrono_ms.get() {
                         Some(ms) => format!("Dernier son → texte validé : {ms} ms"),

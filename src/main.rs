@@ -5,12 +5,16 @@
 #![allow(dead_code)]
 
 mod config;
+mod conversation;
+mod http;
+mod llm;
 mod mic;
 mod resample;
 mod scribe;
 mod settings;
 mod timer;
 mod token;
+mod tts;
 mod ui;
 
 fn main() {

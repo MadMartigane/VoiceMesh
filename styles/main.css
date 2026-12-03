@@ -147,3 +147,15 @@ input:focus-visible {
   align-items: center;
   margin: 0.5rem 0;
 }
+
+.committed li.assistant {
+  color: #1d4ed8;
+}
+
+.committed li.error {
+  color: #b91c1c;
+}
+
+.committed .who {
+  font-weight: 600;
+}

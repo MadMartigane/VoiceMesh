@@ -15,20 +15,26 @@ js-sys = "=0.3.107"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "=0.4.80"
 web-sys = { version = "=0.3.107", features = [
+    "AbortController",
+    "AbortSignal",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
     "AudioContext",
     "AudioContextState",
     "AudioDestinationNode",
     "AudioNode",
     "AudioParam",
+    "AudioScheduledSourceNode",
     "AudioWorklet",
     "AudioWorkletNode",
     "BaseAudioContext",
     "BinaryType",
     "CloseEvent",
-    "console",
     "Event",
     "EventTarget",
+    "FormData",
     "GainNode",
+    "Headers",
     "HtmlInputElement",
     "MediaDevices",
     "MediaStream",
@@ -39,9 +45,15 @@ web-sys = { version = "=0.3.107", features = [
     "MessagePort",
     "Navigator",
     "Performance",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "RequestCache",
+    "RequestInit",
+    "Response",
     "Storage",
     "WebSocket",
     "Window",
+    "console",
 ] }
 
 [lints.rust]

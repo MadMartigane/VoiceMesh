@@ -9,3 +9,10 @@ dist = "dist"
 address = "127.0.0.1"
 port = 8080
 open = false
+
+# Pocket TTS (`pocket-tts serve`, port 8000 by default) only allows the CORS
+# origins `http://localhost:3000` and kyutai.org. Proxying it through Trunk makes
+# its `/tts` endpoint same-origin for the page: http://localhost:8080/pocket-tts/tts.
+[[proxy]]
+backend = "http://localhost:8000/"
+rewrite = "/pocket-tts/"
