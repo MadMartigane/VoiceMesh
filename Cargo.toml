@@ -1,0 +1,47 @@
+[package]
+name = "voicemesh"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "VoiceMesh: browser proof of concept of a fluid voice conversation with an LLM."
+
+[dependencies]
+leptos = { version = "=0.8.22", features = ["csr"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+gloo-net = { version = "0.6", default-features = false, features = ["http"] }
+js-sys = "=0.3.107"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", features = [
+    "AudioContext",
+    "AudioContextState",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "AudioWorklet",
+    "AudioWorkletNode",
+    "BaseAudioContext",
+    "BinaryType",
+    "CloseEvent",
+    "Event",
+    "EventTarget",
+    "GainNode",
+    "HtmlInputElement",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamAudioSourceNode",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MessageEvent",
+    "MessagePort",
+    "Navigator",
+    "Performance",
+    "Storage",
+    "WebSocket",
+    "Window",
+] }
+
+[lints.rust]
+unsafe_code = "forbid"
