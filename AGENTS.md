@@ -33,6 +33,7 @@ Decisions recorded by Mad on 2026-12-04, alongside this principle:
 - `main`: stable. Never commit to it directly, never push to it. Only a pull request from `develop` to `main` is allowed to ship to production.
 - `develop`: the integration branch (since milestone 2, `JALON_2.md`). Never commit to it directly, never push to it. Every feature branch is created from `develop` and merged into `develop`.
 - Every change goes through a pull request from a `feat/<name>` branch (or `fix/<name>`, `docs/<name>`, `chore/<name>`) created from `develop` and targeting `develop`, never `main` directly.
+- Default starting point (set by Mad on 2026-12-04): when Mad asks for a feature without naming a base branch or giving a contrary order, BB8 starts from an up-to-date `develop` and creates a new feature branch from it before doing any work.
 - The durable rules of [`RULES.md`](RULES.md) (Butler review of each pull request) apply.
 - Never merge a pull request, never deploy, never force-push or rewrite published history. Mad merges.
 
