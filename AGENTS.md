@@ -13,6 +13,10 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 - Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md`, `JALON_1.md`, `JALON_2.md` and `RULES.md` stay in French.
 - Talk with the user in the user's language.
 
+## Target architecture (design principle)
+
+Stated by Mad on 2026-12-04. The long-term goal is for the whole application to live in the browser. The only exceptions are outbound calls to external APIs: the LLM, text to speech and speech to text. The target architecture has no local server process: no local TTS server, no local STT server, no local LLM. Today ElevenLabs is the TTS provider for testing, behind a swappable connector interface; that choice is temporary. Pocket TTS and the Trunk dev proxies are development conveniences, not part of the target. New work must move towards this target, never away from it.
+
 ## Working principle
 
 - Mad and BB8 defined the functional brief together; Mad validated it. After that validation BB8 works autonomously: it implements, tests and opens pull requests without waiting for validation between steps. Mad reviews at the pull request stage only.
