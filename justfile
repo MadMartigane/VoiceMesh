@@ -3,9 +3,43 @@
 default:
     @just --list
 
-# Serve the app locally with live reload (microphone works on localhost).
-dev:
-    trunk serve
+# Serve the app locally with live reload (microphone works on localhost), with Pocket TTS on port 8000.
+# Starts Pocket TTS 4.0.1 unless one already answers `GET /health` on port 8000, waits for it to be healthy
+# (up to 3 minutes: the first start downloads the model), then starts Trunk; Ctrl+C stops both.
+# Needs `curl`, and `uvx` (from uv) unless a Pocket TTS already runs. Extra arguments go to `trunk serve`.
+dev *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    health() { curl --silent --fail --max-time 2 --output /dev/null http://localhost:8000/health; }
+    if health; then
+        echo "Pocket TTS already answers on port 8000: reusing it (its language and voice catalogue may differ from the --language french used here)."
+    else
+        if ! command -v uvx >/dev/null; then
+            echo "uvx not found: install uv (README, step 7), or start Pocket TTS yourself on port 8000." >&2
+            exit 1
+        fi
+        uvx pocket-tts@4.0.1 serve --language french &
+        tts=$!
+        trap 'kill "$tts" 2>/dev/null || true; wait "$tts" 2>/dev/null || true' EXIT
+        echo "Waiting for Pocket TTS on port 8000 (the first start downloads the model)..."
+        for _ in $(seq 180); do
+            health && break
+            if ! kill -0 "$tts" 2>/dev/null; then
+                echo "Pocket TTS stopped before it was ready (is port 8000 used by another program?)." >&2
+                exit 1
+            fi
+            sleep 1
+        done
+        if ! health; then
+            echo "Pocket TTS did not answer GET /health on port 8000 within 3 minutes." >&2
+            exit 1
+        fi
+    fi
+    trunk serve {{args}}
+
+# Serve the app locally without starting Pocket TTS.
+serve *args:
+    trunk serve {{args}}
 
 # Build the production bundle into dist/.
 build:
