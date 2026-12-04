@@ -6,6 +6,47 @@ Format: `D-<date>-<n>`, title, then Decision, Why, Alternatives rejected, Source
 
 ---
 
+## 2026-12-04: Provider, model and voice for TTS and STT
+
+The `/spec-it` brief of Mad (2026-12-04), and `AGENTS.md` ("Target architecture"), which asks for ElevenLabs TTS behind a swappable connector interface.
+
+### D-2026-12-04-12. Choices are remembered per provider under version-2 keys
+
+- Decision: the `localStorage` keys are `voicemesh.stt.provider.v2`, `voicemesh.tts.provider.v2`, `voicemesh.stt.<provider>.model.v2`, `voicemesh.tts.<provider>.model.v2`, `voicemesh.tts.<provider>.language.v2` and `voicemesh.tts.<provider>.voice.v2`. The page resolves the provider, then the model, then the language, then the voice. A vanished value falls back to the default (`tts.provider`, `providers.elevenlabs.model_id` / `voice_id`, `scribe_v3_live`), then to the first entry. The version-1 Scribe model, voice and language keys are no longer read. STT changes apply at the next « Démarrer », TTS changes at the next sentence. This replaces the key list of D-2026-12-03-11 for these menus.
+- Why: each provider has its own models and voices, so one saved value per menu would be wrong after a provider switch.
+- Alternatives rejected: migrating the v1 keys (a one-time reset is enough for a POC).
+- Source: `src/settings.rs`, `src/ui.rs`.
+
+### D-2026-12-04-11. Keys and settings per provider: providers.<id> in the configuration
+
+- Decision: the configuration holds the settings of each provider under `providers.<id>` (`providers.elevenlabs`: `api_key`, `voice_id`, `model_id`, `stt_models`; `providers.pocket`: `base_url`, `voices`; see `local/README.md`). The old fields (`elevenlabs.*`, `scribe.models`, `tts.base_url`, `tts.voices`) are still read when the new location is absent. The ElevenLabs key is shared by Scribe and TTS, and the page field stays the fallback. Configured lists now complete the code lists instead of replacing them (amends D-2026-12-03-12 and D-2026-12-03-15). An unknown `tts.provider` stays an error. The schema stays defined once in `src/config.rs` (D-2026-12-04-3).
+- Why: a key and its lists belong to one provider; existing files must keep working.
+- Alternatives rejected: providers declared in the configuration (the page can only drive APIs it has code for); dropping the old fields (breaks existing files).
+- Source: `src/config.rs`, `local/README.md`, `local/config.example.json`.
+
+### D-2026-12-04-10. ElevenLabs TTS models and voices come from its API; Scribe models and Pocket voices stay in code
+
+- Decision: `GET /v1/models` keeps the `can_do_text_to_speech` models that list French, minus `eleven_turbo_v2` and `eleven_turbo_v2_5` (deprecated) and `eleven_v4` and `eleven_v4_turbo` (documented as Text to Dialogue only; not tried with a key). `GET /v2/voices` reads "My voices", all pages of 100, filtered by `verified_languages`. The lists load when ElevenLabs is selected and stay for the page session; « Actualiser » reloads them. A failure shows a French error and Pocket TTS stays usable.
+- Why: the `JALON_2.md` rule (the API when it exists, else a list, no invented endpoint); D-2026-12-03-12 and D-2026-12-03-15 still hold for Scribe and Pocket.
+- Alternatives rejected: the shared voice library (out of scope); keeping the lists in `localStorage` (stale).
+- Source: `src/elevenlabs.rs`, `src/ui.rs`.
+
+### D-2026-12-04-9. ElevenLabs TTS streams raw PCM over HTTP, one request per sentence
+
+- Decision: `POST /v1/text-to-speech/{voice_id}/stream?output_format=pcm_24000`, with the `xi-api-key` header sent by the browser (CORS `*`) and the JSON body `{text, model_id}`, no `language_code`. A `PcmStream` decoder sits next to `WavStream`; the `Speaker` queue, interruption and `Player` are unchanged. Consequence: like the LLM keys (D-2026-12-03-10), the ElevenLabs key reaches the browser.
+- Why: no new dependency and incremental playback.
+- Alternatives rejected: MP3 with a decoder crate (symphonia is MPL-2.0, refused by `deny.toml`); the `stream-input` WebSocket with a `tts_websocket` token (another protocol and queue, later); `decodeAudioData` (not incremental).
+- Source: `src/tts.rs`, `src/elevenlabs.rs`.
+
+### D-2026-12-04-8. TTS and STT providers are connectors behind one interface each
+
+- Decision: `TtsProvider` (Pocket TTS, ElevenLabs) and `SttProvider` (ElevenLabs Scribe) in `src/config.rs` declare id, label, authentication mode (`None`, `ApiKeyHeader`, `SingleUseToken`), models, voices and defaults through exhaustive matches, so a new provider (OpenAI, xAI) must declare them all. `src/stt.rs` (`SttSession`, `SttEvent`, `CommitStrategy`) hides Scribe from the page; `Speaker` dispatches the request per connector; the provider menu shows only connectors the page can drive.
+- Why: `AGENTS.md` "Target architecture"; providers expose lists and authentication differently (ElevenLabs single-use tokens, server-minted tokens elsewhere).
+- Alternatives rejected: trait objects (async methods need boxing; one implementation per direction today); providers declared in the configuration.
+- Source: `src/config.rs`, `src/stt.rs`, `src/tts.rs`.
+
+---
+
 ## 2026-12-04: Local dev proxy and configuration API
 
 Mad gave BB8 full autonomy on this work (2026-12-04, 10:20): every point below was decided by BB8 and is listed in the commit message. Context: the browser-only principle, the dev-only proxy and the ElevenLabs-shaped protocol recorded in `AGENTS.md` ("Target architecture").
