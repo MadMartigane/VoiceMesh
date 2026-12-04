@@ -21,9 +21,9 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 
 ## Branches
 
-- `main`: stable. Never commit to it directly, never push to it.
-- `develop`: integration branch since milestone 2. Never commit to it directly, never push to it.
-- Every change goes through a pull request from a `feat/<name>` branch (or `fix/<name>`, `docs/<name>`, `chore/<name>`) created from `develop`, targeting `develop` (`JALON_2.md`).
+- `main`: stable. Never commit to it directly, never push to it. Only a pull request from `develop` to `main` is allowed to ship to production.
+- `develop`: the integration branch (since milestone 2, `JALON_2.md`). Never commit to it directly, never push to it. Every feature branch is created from `develop` and merged into `develop`.
+- Every change goes through a pull request from a `feat/<name>` branch (or `fix/<name>`, `docs/<name>`, `chore/<name>`) created from `develop` and targeting `develop`, never `main` directly.
 - The durable rules of [`RULES.md`](RULES.md) (Butler review of each pull request) apply.
 - Never merge a pull request, never deploy, never force-push or rewrite published history. Mad merges.
 
