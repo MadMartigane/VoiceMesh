@@ -16,8 +16,8 @@ All sections and fields are optional; the example shows them all.
 - `tts`: `provider` (`pocket` or `elevenlabs`; the page speaks with Pocket TTS until the ElevenLabs connector is written), `base_url` of Pocket TTS, `voices`.
 - `turn`: `vad_model` and `smart_turn_model`, the paths of the two local models.
 
-The proxy refuses a body that is not a JSON object, that has a wrongly typed field, or an unknown `tts.provider` (422). Unknown fields are kept and ignored; an engine or voice with a blank id, or a duplicate id, is dropped by the page.
+The proxy refuses a body that is not a JSON object, that has a wrongly typed field, an unknown `tts.provider`, or an entry the page would silently drop (a blank or duplicate id, an engine without `base_url` or `model`) (422). Unknown fields are kept and ignored; if the page reads a static file, those unusable entries are still dropped there.
 
-`GET /v1/voicemesh/config` returns the keys in clear: the proxy is local and dev-only, listens on `127.0.0.1` only and answers local callers only.
+`GET /v1/voicemesh/config` returns the keys in clear, with `Cache-Control: no-store`: the proxy is local and dev-only, listens on `127.0.0.1` only and answers local callers only.
 
 Never commit `config.local.json` or a model: `.gitignore` excludes them and `just check` fails if one is tracked. The keys of `config.local.json` end up in `dist/local/`, which is git-ignored too; do not publish `dist/`.

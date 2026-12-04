@@ -12,9 +12,11 @@
 //! Routes:
 //! - `GET /v1/voicemesh/config`: the configuration file, as saved (`{}` when the
 //!   file does not exist yet). Keys are returned in clear: the proxy is local.
-//! - `PUT /v1/voicemesh/config`: validates the JSON body with the same parser as
-//!   the page, writes it atomically to the file (mode 600 on Unix) and answers
-//!   with the saved text. An invalid body changes nothing.
+//!   The response carries `Cache-Control: no-store`.
+//! - `PUT /v1/voicemesh/config`: validates the JSON body with the shared schema,
+//!   refuses entries the page would silently drop, writes it atomically to the
+//!   file (mode 600 on Unix, also forced if a stale temporary file already
+//!   exists) and answers with the saved text. An invalid body changes nothing.
 //!
 //! The configuration is loaded and validated at start-up and kept in memory. A
 //! `PUT` applies at once and is written to the file. A hand edit of the file
@@ -98,18 +100,20 @@ enum SetError {
     Write(String),
 }
 
-/// A configuration must be a JSON object that the page's parser accepts.
+/// A configuration must be a JSON object that the shared schema accepts, with
+/// no entry the page would silently drop.
 fn validate(text: &str) -> Result<(), String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
     if !value.is_object() {
         return Err("the configuration must be a JSON object".to_owned());
     }
-    config::parse_config(text).map(|_| ())
+    config::validate_config(text).map(|_| ())
 }
 
 /// Writes `text` next to the file, then renames it over the file, so a crash
-/// never leaves a half-written configuration. The file holds keys: mode 600.
+/// never leaves a half-written configuration. The file holds keys: mode 600,
+/// forced after open so a leftover temporary file cannot keep a looser mode.
 fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path
         .parent()
@@ -125,16 +129,34 @@ fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let result = options.open(&temporary).and_then(|mut file| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()
     });
-    match result.and_then(|()| fs::rename(&temporary, path)) {
+    match result.and_then(|()| {
+        fs::rename(&temporary, path)?;
+        sync_parent(path)
+    }) {
         Ok(()) => Ok(()),
         Err(error) => {
             let _ = fs::remove_file(&temporary);
             Err(error)
         }
     }
+}
+
+/// Makes the rename durable: a file `sync_all` does not persist the directory
+/// entry until the parent directory is synced too.
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::File::open(parent)?.sync_all()
 }
 
 /// An ElevenLabs-shaped error: `{"detail": {"status": ..., "message": ...}}`.
@@ -147,7 +169,14 @@ fn error(status: StatusCode, name: &str, message: &str) -> Response {
 }
 
 fn json_text(text: String) -> Response {
-    ([(header::CONTENT_TYPE, "application/json")], text).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        text,
+    )
+        .into_response()
 }
 
 async fn get_config(State(store): State<Arc<ConfigStore>>) -> Response {
@@ -256,10 +285,28 @@ mod tests {
     }
 
     async fn send(app: &Router, request: Request<Body>) -> (StatusCode, String) {
+        let (status, _, body) = send_with_headers(app, request).await;
+        (status, body)
+    }
+
+    async fn send_with_headers(
+        app: &Router,
+        request: Request<Body>,
+    ) -> (StatusCode, HeaderMap, String) {
         let response = app.clone().oneshot(request).await.unwrap();
         let status = response.status();
+        let headers = response.headers().clone();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, String::from_utf8(bytes.to_vec()).unwrap())
+        (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn assert_no_store(headers: &HeaderMap) {
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .map(|value| value.as_bytes()),
+            Some(b"no-store".as_slice())
+        );
     }
 
     fn store(dir: &tempfile::TempDir, content: Option<&str>) -> Arc<ConfigStore> {
@@ -275,8 +322,9 @@ mod tests {
     async fn a_missing_file_serves_an_empty_object() {
         let dir = tempfile::tempdir().unwrap();
         let app = app(store(&dir, None));
-        let (status, body) = send(&app, request("GET", None)).await;
+        let (status, headers, body) = send_with_headers(&app, request("GET", None)).await;
         assert_eq!(status, StatusCode::OK);
+        assert_no_store(&headers);
         assert_eq!(body.trim(), "{}");
     }
 
@@ -284,8 +332,9 @@ mod tests {
     async fn get_serves_the_file_loaded_at_start_up() {
         let dir = tempfile::tempdir().unwrap();
         let app = app(store(&dir, Some(FAKE)));
-        let (status, body) = send(&app, request("GET", None)).await;
+        let (status, headers, body) = send_with_headers(&app, request("GET", None)).await;
         assert_eq!(status, StatusCode::OK);
+        assert_no_store(&headers);
         assert_eq!(body, FAKE);
     }
 
@@ -294,8 +343,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(&dir, None);
         let app = app(Arc::clone(&store));
-        let (status, body) = send(&app, request("PUT", Some(FAKE))).await;
+        let (status, headers, body) = send_with_headers(&app, request("PUT", Some(FAKE))).await;
         assert_eq!(status, StatusCode::OK);
+        assert_no_store(&headers);
         assert_eq!(body, FAKE);
         assert_eq!(fs::read_to_string(store.path()).unwrap(), FAKE);
         let (_, body) = send(&app, request("GET", None)).await;
@@ -368,6 +418,46 @@ mod tests {
             .headers_mut()
             .insert(header::ORIGIN, "http://127.0.0.1:8080".parse().unwrap());
         assert_eq!(send(&app, local).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn put_refuses_entries_the_page_would_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir, Some(FAKE));
+        let app = app(Arc::clone(&store));
+        let dropped = r#"{"llm":{"engines":[{"id":"x","model":"m","base_url":""}]}}"#;
+        let (status, body) = send(&app, request("PUT", Some(dropped))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["detail"]["status"], "invalid_configuration");
+        assert!(
+            value["detail"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("base_url")),
+            "{body}"
+        );
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), FAKE);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_stale_temporary_file_is_published_with_mode_600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir, Some(FAKE));
+        let mut temporary = store.path().as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        fs::write(&temporary, "stale").unwrap();
+        let mut permissions = fs::metadata(&temporary).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&temporary, permissions).unwrap();
+        let app = app(Arc::clone(&store));
+        let (status, _) = send(&app, request("PUT", Some(FAKE))).await;
+        assert_eq!(status, StatusCode::OK);
+        let mode = fs::metadata(store.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!temporary.exists());
     }
 
     #[test]

@@ -287,7 +287,7 @@ impl Config {
         let tts_provider = match non_blank(raw.tts.provider) {
             None => TtsProvider::default(),
             Some(id) => TtsProvider::from_id(&id).ok_or_else(|| {
-                format!("tts.provider inconnu : « {id} » (attendu : pocket ou elevenlabs)")
+                format!("unknown tts.provider: {id} (expected: pocket or elevenlabs)")
             })?,
         };
         let engines = raw
@@ -337,11 +337,71 @@ impl Config {
 
 /// Parses the configuration file. Unknown fields are ignored; invalid entries
 /// (blank id, base URL or model, duplicate id) are dropped; an unknown
-/// `tts.provider` is an error.
+/// `tts.provider` is an error. Protocol messages are in English; the page
+/// presents them in French.
 pub fn parse_config(json: &str) -> Result<Config, String> {
     serde_json::from_str::<RawConfig>(json)
-        .map_err(|error| format!("configuration illisible : {error}"))
+        .map_err(|error| format!("unreadable configuration: {error}"))
         .and_then(Config::from_raw)
+}
+
+/// Like `parse_config`, but refuses entries that `parse_config` would drop.
+/// The proxy uses this before it writes the file, so a save cannot silently
+/// remove an engine, a voice or a Scribe model.
+#[allow(dead_code)] // used by the proxy and the tests
+pub fn validate_config(json: &str) -> Result<Config, String> {
+    let raw: RawConfig =
+        serde_json::from_str(json).map_err(|error| format!("unreadable configuration: {error}"))?;
+    reject_unusable_entries(&raw)?;
+    Config::from_raw(raw)
+}
+
+#[allow(dead_code)] // used by validate_config in the proxy and the tests
+fn reject_unusable_entries(raw: &RawConfig) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for engine in &raw.llm.engines {
+        let id = engine.id.trim();
+        if id.is_empty() {
+            return Err("llm.engines has an entry with a blank id".to_owned());
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err(format!("llm.engines has a duplicate id: {id}"));
+        }
+        if engine.base_url.trim().is_empty() {
+            return Err(format!("llm.engines entry \"{id}\" is missing base_url"));
+        }
+        if engine.model.trim().is_empty() {
+            return Err(format!("llm.engines entry \"{id}\" is missing model"));
+        }
+    }
+    if let Some(models) = &raw.scribe.models {
+        reject_blank_or_duplicate_ids(
+            models.iter().map(|model| model.id.as_str()),
+            "scribe.models",
+        )?;
+    }
+    if let Some(voices) = &raw.tts.voices {
+        reject_blank_or_duplicate_ids(voices.iter().map(|voice| voice.id.as_str()), "tts.voices")?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)] // used by validate_config in the proxy and the tests
+fn reject_blank_or_duplicate_ids<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    field: &str,
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(format!("{field} has an entry with a blank id"));
+        }
+        if !seen.insert(id) {
+            return Err(format!("{field} has a duplicate id: {id}"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -423,6 +483,36 @@ mod tests {
     fn a_broken_file_is_an_error() {
         assert!(parse_config("{").is_err());
         assert!(parse_config(r#"{"llm":{"engines":"nope"}}"#).is_err());
+        let error = parse_config("{").expect_err("broken");
+        assert!(error.contains("unreadable configuration"), "{error}");
+    }
+
+    #[test]
+    fn validate_config_refuses_entries_that_parse_config_would_drop() {
+        let dropped = r#"{"llm":{"engines":[
+            {"id":"x","model":"m","base_url":""}
+        ]}}"#;
+        assert!(parse_config(dropped).is_ok());
+        let error = validate_config(dropped).expect_err("blank base_url");
+        assert!(error.contains("base_url"), "{error}");
+
+        let duplicate = r#"{"llm":{"engines":[
+            {"id":"a","base_url":"https://a.example/v1","model":"m1"},
+            {"id":"a","base_url":"https://b.example/v1","model":"m2"}
+        ]}}"#;
+        assert_eq!(parse_config(duplicate).unwrap().llm_engines.len(), 1);
+        let error = validate_config(duplicate).expect_err("duplicate");
+        assert!(error.contains("duplicate id"), "{error}");
+
+        let blank_scribe = r#"{"scribe":{"models":[{"id":""}]}}"#;
+        assert!(parse_config(blank_scribe).is_ok());
+        let error = validate_config(blank_scribe).expect_err("blank scribe id");
+        assert!(error.contains("scribe.models"), "{error}");
+
+        let ok =
+            r#"{"llm":{"engines":[{"id":"a","base_url":"https://a.example/v1","model":"m"}]}}"#;
+        assert!(validate_config(ok).is_ok());
+        assert!(validate_config("{}").is_ok());
     }
 
     #[test]
