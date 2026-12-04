@@ -49,16 +49,69 @@ fn json_body_ok(response: &Response) -> bool {
             .is_some_and(|value| value.contains("text/html"))
 }
 
-/// The message of an ElevenLabs-shaped error body, or the status.
+/// The message of an ElevenLabs-shaped error body, or the status, presented
+/// in French for the page.
 fn error_message(status: u16, body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body)
+    let message = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|value| {
             value["detail"]["message"]
                 .as_str()
                 .map(std::borrow::ToOwned::to_owned)
         })
-        .unwrap_or_else(|| format!("erreur HTTP {status}"))
+        .unwrap_or_else(|| format!("erreur HTTP {status}"));
+    present_error(&message)
+}
+
+/// Turns an English protocol error into the French text shown in the page.
+pub fn present_error(message: &str) -> String {
+    if let Some(rest) = message.strip_prefix("invalid JSON: ") {
+        return format!("JSON invalide : {rest}");
+    }
+    if message == "the configuration must be a JSON object" {
+        return "la configuration doit être un objet JSON".to_owned();
+    }
+    if let Some(rest) = message.strip_prefix("unreadable configuration: ") {
+        return format!("configuration illisible : {rest}");
+    }
+    if let Some(id) = message
+        .strip_prefix("unknown tts.provider: ")
+        .and_then(|rest| rest.strip_suffix(" (expected: pocket or elevenlabs)"))
+    {
+        return format!("tts.provider inconnu : « {id} » (attendu : pocket ou elevenlabs)");
+    }
+    if let Some(rest) = message.strip_prefix("the configuration file could not be written: ") {
+        return format!("le fichier de configuration n'a pas pu être écrit : {rest}");
+    }
+    if message == "the content type must be application/json" {
+        return "le type de contenu doit être application/json".to_owned();
+    }
+    const FIELDS: [(&str, &str); 3] = [
+        ("llm.engines", "llm.engines"),
+        ("scribe.models", "scribe.models"),
+        ("tts.voices", "tts.voices"),
+    ];
+    for (english, french) in FIELDS {
+        if message == format!("{english} has an entry with a blank id") {
+            return format!("{french} contient une entrée sans id");
+        }
+        if let Some(id) = message.strip_prefix(&format!("{english} has a duplicate id: ")) {
+            return format!("{french} a un id en double : {id}");
+        }
+    }
+    if let Some(id) = message
+        .strip_prefix("llm.engines entry \"")
+        .and_then(|rest| rest.strip_suffix("\" is missing base_url"))
+    {
+        return format!("llm.engines « {id} » n'a pas de base_url");
+    }
+    if let Some(id) = message
+        .strip_prefix("llm.engines entry \"")
+        .and_then(|rest| rest.strip_suffix("\" is missing model"))
+    {
+        return format!("llm.engines « {id} » n'a pas de model");
+    }
+    message.to_owned()
 }
 
 /// Reads the configuration text from the proxy. `None` when no proxy answers.
@@ -141,5 +194,35 @@ async fn load_static() -> (Config, ConfigSource) {
             Err(error) => (Config::default(), ConfigSource::Invalid(error)),
         },
         Err(error) => (Config::default(), ConfigSource::Invalid(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::present_error;
+
+    #[test]
+    fn present_error_translates_protocol_messages() {
+        assert_eq!(
+            present_error("unreadable configuration: expected ident"),
+            "configuration illisible : expected ident"
+        );
+        assert_eq!(
+            present_error("unknown tts.provider: azure (expected: pocket or elevenlabs)"),
+            "tts.provider inconnu : « azure » (attendu : pocket ou elevenlabs)"
+        );
+        assert_eq!(
+            present_error("llm.engines entry \"x\" is missing base_url"),
+            "llm.engines « x » n'a pas de base_url"
+        );
+        assert_eq!(
+            present_error("llm.engines has a duplicate id: a"),
+            "llm.engines a un id en double : a"
+        );
+        assert_eq!(
+            present_error("the configuration must be a JSON object"),
+            "la configuration doit être un objet JSON"
+        );
+        assert_eq!(present_error("erreur HTTP 500"), "erreur HTTP 500");
     }
 }

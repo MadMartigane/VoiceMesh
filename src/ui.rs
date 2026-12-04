@@ -123,6 +123,8 @@ struct UiState {
     config_source: RwSignal<ConfigSource>,
     /// The raw JSON the proxy served, edited in the configuration editor.
     config_text: RwSignal<String>,
+    /// The last text loaded from or saved to the proxy, used to detect unsaved edits.
+    config_baseline: RwSignal<String>,
     config_notice: RwSignal<Option<Notice>>,
     config_saving: RwSignal<bool>,
     scribe_model: RwSignal<Option<String>>,
@@ -149,6 +151,7 @@ impl UiState {
             config: RwSignal::new(Config::default()),
             config_source: RwSignal::new(ConfigSource::Loading),
             config_text: RwSignal::new(String::new()),
+            config_baseline: RwSignal::new(String::new()),
             config_notice: RwSignal::new(None),
             config_saving: RwSignal::new(false),
             scribe_model: RwSignal::new(None),
@@ -794,7 +797,9 @@ pub fn App() -> impl IntoView {
         let models = Rc::clone(&models);
         spawn_local(async move {
             let loaded = config_fetch::load().await;
-            state.config_text.set(loaded.text.unwrap_or_default());
+            let text = loaded.text.clone().unwrap_or_default();
+            state.config_text.set(text.clone());
+            state.config_baseline.set(text);
             if let Some(speaker) = conversation.speaker() {
                 speaker.set_engine(&loaded.config.tts_base_url);
             }
@@ -821,7 +826,9 @@ pub fn App() -> impl IntoView {
                 let notice = match config_fetch::save(&state.config_text.get_untracked()).await {
                     Ok(saved) => {
                         let loaded = config_fetch::from_proxy_text(saved);
-                        state.config_text.set(loaded.text.unwrap_or_default());
+                        let text = loaded.text.clone().unwrap_or_default();
+                        state.config_text.set(text.clone());
+                        state.config_baseline.set(text);
                         if let Some(speaker) = conversation.speaker() {
                             speaker.set_engine(&loaded.config.tts_base_url);
                         }
@@ -831,7 +838,7 @@ pub fn App() -> impl IntoView {
                         }
                         Notice {
                             ok: true,
-                            text: "Configuration enregistrée par le proxy et appliquée.".to_owned(),
+                            text: "Configuration enregistrée par le proxy et appliquée (Scribe : au prochain Démarrer).".to_owned(),
                         }
                     }
                     Err(error) => Notice {
@@ -847,11 +854,39 @@ pub fn App() -> impl IntoView {
     let on_config_reload = {
         let conversation = Rc::clone(&conversation);
         move |_| {
+            if state.config_text.get_untracked() != state.config_baseline.get_untracked() {
+                let confirmed = web_sys::window()
+                    .and_then(|window| {
+                        window
+                            .confirm_with_message(
+                                "Les modifications non enregistrées seront perdues. Continuer ?",
+                            )
+                            .ok()
+                    })
+                    .unwrap_or(false);
+                if !confirmed {
+                    return;
+                }
+            }
             let conversation = Rc::clone(&conversation);
             spawn_local(async move {
                 state.config_notice.set(None);
                 let loaded = config_fetch::load().await;
-                state.config_text.set(loaded.text.unwrap_or_default());
+                let from_proxy = loaded.text.is_some()
+                    && matches!(
+                        loaded.source,
+                        ConfigSource::Proxy | ConfigSource::Invalid(_)
+                    );
+                if !from_proxy {
+                    state.config_notice.set(Some(Notice {
+                        ok: false,
+                        text: "Le proxy ne répond pas : l'éditeur est inchangé.".to_owned(),
+                    }));
+                    return;
+                }
+                let text = loaded.text.clone().unwrap_or_default();
+                state.config_text.set(text.clone());
+                state.config_baseline.set(text);
                 if let Some(speaker) = conversation.speaker() {
                     speaker.set_engine(&loaded.config.tts_base_url);
                 }
@@ -998,7 +1033,10 @@ pub fn App() -> impl IntoView {
                         ConfigSource::Proxy => "Configuration lue depuis le proxy de dev (local/config.local.json), modifiable ci-dessous.".to_owned(),
                         ConfigSource::File => "Configuration lue depuis local/config.local.json (pas de proxy : lance « just dev » pour pouvoir la modifier ici).".to_owned(),
                         ConfigSource::Missing => "Pas de proxy ni de local/config.local.json : lance « just dev », ou copie local/config.example.json (voir README).".to_owned(),
-                        ConfigSource::Invalid(error) => format!("Configuration ignorée : {error}"),
+                        ConfigSource::Invalid(error) => format!(
+                            "Configuration ignorée : {}",
+                            config_fetch::present_error(&error)
+                        ),
                     }}
                 </p>
                 <details class="config-editor" class:hidden=move || !matches!(state.config_source.get(), ConfigSource::Proxy | ConfigSource::Invalid(_)) || state.config_text.with(String::is_empty)>

@@ -10,9 +10,16 @@ Format: `D-<date>-<n>`, title, then Decision, Why, Alternatives rejected, Source
 
 Mad gave BB8 full autonomy on this work (2026-12-04, 10:20): every point below was decided by BB8 and is listed in the commit message. Context: the browser-only principle, the dev-only proxy and the ElevenLabs-shaped protocol recorded in `AGENTS.md` ("Target architecture").
 
+### D-2026-12-04-7. Protocol error messages are in English; the page presents them in French
+
+- **Decision.** Messages that travel in the browser-to-proxy contract — including `detail.message` of the ElevenLabs-shaped envelope and the errors of the shared parser in `config.rs` — are in English. The page translates them for the French interface.
+- **Why.** The protocol, the proxy's other errors and the documentation are already in English. A French `detail.message` mixed the contract with the UI. The app itself stays French-first.
+- **Alternatives rejected.** Leaving the shared parser in French and documenting the exception. Translating the whole error envelope, including `detail.status`, into French.
+- **Source.** Butler review of pull request #5, decided by BB8 on 2026-12-04.
+
 ### D-2026-12-04-6. The page reads the configuration from the proxy, and falls back to the static file
 
-- **Decision.** The page first calls `GET /api/v1/voicemesh/config`. Trunk forwards `/api/` to the proxy (`Trunk.toml`), so the call is same-origin. If no proxy answers (or Trunk answers with `index.html`), it reads `local/config.local.json` from the bundle as before. The "Configuration" panel shows an editor (a JSON text area with "Enregistrer" and "Recharger") only when the proxy served the configuration; a saved configuration is applied at once (engines, Scribe models, voices, TTS base URL).
+- **Decision.** The page first calls `GET /api/v1/voicemesh/config`. Trunk forwards `/api/` to the proxy (`Trunk.toml`), so the call is same-origin. If no proxy answers (or Trunk answers with `index.html`), it reads `local/config.local.json` from the bundle as before. The "Configuration" panel shows an editor (a JSON text area with "Enregistrer" and "Recharger") only when the proxy served the configuration; a saved configuration is applied at once for the engines, the voices and the TTS base URL. A change to the Scribe model takes effect at the next « Démarrer », because the WebSocket URL is built when the session starts. « Recharger » asks for confirmation when the editor has unsaved changes, and keeps the editor if the proxy no longer answers.
 - **Why.** `just serve` and a static `dist/` keep working without the proxy; the page needs no CORS because the proxy is reached through Trunk, so no other website can read the keys that `GET` returns.
 - **Alternatives rejected.** The page calling `http://127.0.0.1:8787` directly: needs CORS headers on a route that returns keys. Dropping the static file: breaks `just serve` and the milestone 1 behaviour.
 - **Source.** `src/config_fetch.rs`, `src/ui.rs`, `Trunk.toml`.
