@@ -1,4 +1,5 @@
-//! WebSocket client for ElevenLabs Scribe v3 Live (realtime speech to text).
+//! WebSocket client for ElevenLabs Scribe v3 Live (realtime speech to text):
+//! the ElevenLabs connector of `stt.rs`.
 //!
 //! Protocol, checked against the ElevenLabs documentation on 2026-12-03
 //! (see `DECISIONS.md`): the browser opens
@@ -15,6 +16,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{CloseEvent, MessageEvent, WebSocket};
 
 use crate::mic::SAMPLE_RATE;
+use crate::stt::{CommitStrategy, SttEvent};
 
 /// Base of the realtime transcription endpoint.
 const ENDPOINT: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
@@ -35,7 +37,7 @@ const VAD_FLUSH_CHUNK: [u8; 3_200] = [0; 3_200];
 const READY_STATE_OPEN: u16 = 1;
 
 /// Percent-encodes everything except unreserved URL characters.
-fn percent_encode(value: &str) -> String {
+pub fn percent_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -45,17 +47,6 @@ fn percent_encode(value: &str) -> String {
         }
     }
     encoded
-}
-
-/// Who decides the end of a segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitStrategy {
-    /// Scribe's server VAD commits after `VAD_SILENCE_SECS` of silence
-    /// (milestone 1, and the fallback of milestone 2).
-    Vad,
-    /// The page commits (`commit: true`) when the local turn-taking (VAD + Smart
-    /// Turn) decides that the turn is over.
-    Manual,
 }
 
 /// Builds the connection URL: the chosen realtime `model_id`, 16 kHz PCM, French
@@ -95,26 +86,6 @@ pub fn chunk_message(pcm: &[u8], commit: bool) -> String {
     .expect("a struct of strings, a bool and a number always serializes")
 }
 
-/// What the page needs to know about the session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScribeEvent {
-    /// The WebSocket is open; the session is not ready yet.
-    Opened,
-    /// `session_started`: audio can be sent.
-    Started { session_id: String },
-    /// `partial_transcript`: the in-progress segment, which later partials replace.
-    Partial { text: String },
-    /// `committed_transcript`: the stable text of a finished segment.
-    Committed { text: String },
-    /// An error message from the server (`auth_error`, `rate_limited`, ...); the
-    /// server closes the connection afterwards.
-    ServerError { kind: String, message: String },
-    /// The WebSocket closed.
-    Closed { code: u16, reason: String },
-    /// The WebSocket reported an error.
-    SocketError,
-}
-
 #[derive(Deserialize)]
 struct RawMessage {
     message_type: String,
@@ -125,19 +96,19 @@ struct RawMessage {
 
 /// Parses a text frame from the server. Frames the page does not use (for
 /// example `committed_transcript_with_timestamps`) give `None`.
-pub fn parse_server_message(raw: &str) -> Option<ScribeEvent> {
+pub fn parse_server_message(raw: &str) -> Option<SttEvent> {
     let message: RawMessage = serde_json::from_str(raw).ok()?;
     match message.message_type.as_str() {
-        "session_started" => Some(ScribeEvent::Started {
+        "session_started" => Some(SttEvent::Started {
             session_id: message.session_id.unwrap_or_default(),
         }),
-        "partial_transcript" => Some(ScribeEvent::Partial {
+        "partial_transcript" => Some(SttEvent::Partial {
             text: message.text.unwrap_or_default(),
         }),
-        "committed_transcript" => Some(ScribeEvent::Committed {
+        "committed_transcript" => Some(SttEvent::Committed {
             text: message.text.unwrap_or_default(),
         }),
-        kind => message.error.map(|error| ScribeEvent::ServerError {
+        kind => message.error.map(|error| SttEvent::ServerError {
             kind: kind.to_owned(),
             message: error,
         }),
@@ -182,14 +153,14 @@ impl ScribeSession {
         token: &str,
         model_id: &str,
         strategy: CommitStrategy,
-        on_event: impl Fn(ScribeEvent) + 'static,
+        on_event: impl Fn(SttEvent) + 'static,
     ) -> Result<Self, String> {
         let socket = WebSocket::new(&connection_url(token, model_id, strategy))
             .map_err(|_| "impossible d'ouvrir la connexion WebSocket".to_owned())?;
         let on_event = Rc::new(on_event);
 
         let handler = Rc::clone(&on_event);
-        let on_open = Closure::<dyn FnMut()>::new(move || handler(ScribeEvent::Opened));
+        let on_open = Closure::<dyn FnMut()>::new(move || handler(SttEvent::Opened));
 
         let handler = Rc::clone(&on_event);
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
@@ -206,11 +177,11 @@ impl ScribeSession {
         });
 
         let handler = Rc::clone(&on_event);
-        let on_error = Closure::<dyn FnMut()>::new(move || handler(ScribeEvent::SocketError));
+        let on_error = Closure::<dyn FnMut()>::new(move || handler(SttEvent::SocketError));
 
         let handler = on_event;
         let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
-            handler(ScribeEvent::Closed {
+            handler(SttEvent::Closed {
                 code: event.code(),
                 reason: event.reason(),
             });
@@ -361,17 +332,17 @@ mod tests {
             parse_server_message(
                 r#"{"message_type":"session_started","session_id":"sess_1","config":{"sample_rate":16000}}"#
             ),
-            Some(ScribeEvent::Started {
+            Some(SttEvent::Started {
                 session_id: "sess_1".into()
             })
         );
         assert_eq!(
             parse_server_message(r#"{"message_type":"partial_transcript","text":"bon"}"#),
-            Some(ScribeEvent::Partial { text: "bon".into() })
+            Some(SttEvent::Partial { text: "bon".into() })
         );
         assert_eq!(
             parse_server_message(r#"{"message_type":"committed_transcript","text":"Bonjour."}"#),
-            Some(ScribeEvent::Committed {
+            Some(SttEvent::Committed {
                 text: "Bonjour.".into()
             })
         );
@@ -381,7 +352,7 @@ mod tests {
     fn parses_errors_and_ignores_the_rest() {
         assert_eq!(
             parse_server_message(r#"{"message_type":"rate_limited","error":"slow down"}"#),
-            Some(ScribeEvent::ServerError {
+            Some(SttEvent::ServerError {
                 kind: "rate_limited".into(),
                 message: "slow down".into()
             })
