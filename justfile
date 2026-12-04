@@ -5,9 +5,9 @@ default:
 
 # Serve the app locally with live reload (microphone works on localhost), with the dev proxy on port 8787
 # and Pocket TTS on port 8000.
-# Starts the dev proxy (configuration API, `just proxy`) and Pocket TTS 4.0.1 unless one already answers
-# `GET /health` on port 8000, waits for it to be healthy (up to 3 minutes: the first start downloads the
-# model), then starts Trunk; Ctrl+C stops everything it started.
+# Starts the dev proxy (configuration API, `just proxy`), waits until it answers, and Pocket TTS 4.0.1 unless
+# one already answers `GET /health` on port 8000, waits for it to be healthy (up to 3 minutes: the first
+# start downloads the model), then starts Trunk; Ctrl+C stops everything it started.
 # Needs `curl`, and `uvx` (from uv) unless a Pocket TTS already runs. Extra arguments go to `trunk serve`.
 dev *args:
     #!/usr/bin/env bash
@@ -15,15 +15,36 @@ dev *args:
     health() { curl --silent --fail --max-time 2 --output /dev/null http://localhost:8000/health; }
     pids=()
     cleanup() {
-        for pid in "${pids[@]}"; do
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-        done
+        # bash 3.2 (macOS) errors on "${pids[@]}" when the array is empty and
+        # `set -u` is on, for example if `cargo build` failed before any pid.
+        if ((${#pids[@]})); then
+            for pid in "${pids[@]}"; do
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+            done
+        fi
     }
     trap cleanup EXIT
     cargo build --quiet --package voicemesh-proxy
     target/debug/voicemesh-proxy &
     pids+=($!)
+    echo "Waiting for the dev proxy on port 8787..."
+    proxy_ready=0
+    for _ in $(seq 50); do
+        if curl --silent --fail --max-time 1 --output /dev/null http://127.0.0.1:8787/v1/voicemesh/config; then
+            proxy_ready=1
+            break
+        fi
+        if ! kill -0 "${pids[0]}" 2>/dev/null; then
+            echo "The dev proxy stopped before it was ready." >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+    if [ "$proxy_ready" -ne 1 ]; then
+        echo "The dev proxy did not answer GET /v1/voicemesh/config on port 8787." >&2
+        exit 1
+    fi
     if health; then
         echo "Pocket TTS already answers on port 8000: reusing it (its language and voice catalogue may differ from the --language french used here)."
     else
