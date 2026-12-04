@@ -1,17 +1,19 @@
-//! Runtime configuration: LLM engines, Scribe models, TTS voices, endpoints and
-//! keys.
+//! Runtime configuration schema: LLM engines, Scribe models, TTS provider and
+//! voices, endpoints and keys. Pure parsing, no browser API.
 //!
 //! Mad decided that endpoints and keys stay in the configuration, not in the
-//! interface. For a static browser app, the configuration is a JSON file that the
-//! page fetches at start-up: `local/config.local.json`, git-ignored, copied into
-//! the bundle by Trunk. `local/config.example.json` is the committed template,
-//! with fake placeholders and no key. Without a local file the page still works
-//! as in milestone 1 (ElevenLabs key typed in the page), with no LLM engine.
+//! interface. The configuration is the JSON file `local/config.local.json`,
+//! git-ignored; `local/config.example.json` is the committed template, with fake
+//! placeholders and no key. The page gets it from the local dev proxy
+//! (`GET /v1/voicemesh/config`, see `config_fetch.rs`), or from the file copied
+//! into the bundle by Trunk. Without a file the page still works as in
+//! milestone 1 (ElevenLabs key typed in the page), with no LLM engine.
+//!
+//! This file is shared: the page compiles it, and the dev proxy (`proxy/`)
+//! includes it to validate a configuration before saving it, so the schema has
+//! one definition.
 
 use serde::Deserialize;
-
-/// Where the page fetches its configuration, relative to `index.html`.
-pub const CONFIG_URL: &str = "local/config.local.json";
 
 /// Default base URL of Pocket TTS: the Trunk proxy to `pocket-tts serve`
 /// (see `Trunk.toml`), which avoids the CORS refusal of the server.
@@ -23,8 +25,41 @@ pub const DEFAULT_VAD_MODEL: &str = "local/models/silero_vad_16k_op15.onnx";
 /// Default location of the Smart Turn v3 model (`just models` downloads it).
 pub const DEFAULT_SMART_TURN_MODEL: &str = "local/models/smart-turn-v3.2-gpu.onnx";
 
+/// Default ElevenLabs TTS model: low latency, multilingual.
+pub const DEFAULT_ELEVENLABS_MODEL: &str = "eleven_flash_v2_5";
+
 /// Default LLM timeout: the whole reply must arrive within this delay.
 pub const DEFAULT_LLM_TIMEOUT_SECS: u32 = 30;
+
+/// Which text-to-speech engine reads the reply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TtsProvider {
+    /// Pocket TTS on Mad's machine, through the dev proxy (development only).
+    #[default]
+    Pocket,
+    /// ElevenLabs text to speech, called from the browser (temporary default of
+    /// the target architecture, see `AGENTS.md`).
+    ElevenLabs,
+}
+
+impl TtsProvider {
+    /// The value used in the configuration file.
+    #[allow(dead_code)] // used by the tests and the ElevenLabs connector to come
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Pocket => "pocket",
+            Self::ElevenLabs => "elevenlabs",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "pocket" => Some(Self::Pocket),
+            "elevenlabs" => Some(Self::ElevenLabs),
+            _ => None,
+        }
+    }
+}
 
 /// One LLM engine: an OpenAI-compatible API and a model.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -79,6 +114,11 @@ pub struct Voice {
 struct RawElevenLabs {
     #[serde(default)]
     api_key: Option<String>,
+    /// ElevenLabs names: `voice_id` and `model_id` of the text-to-speech API.
+    #[serde(default)]
+    voice_id: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -99,6 +139,8 @@ struct RawScribe {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawTts {
+    #[serde(default)]
+    provider: Option<String>,
     #[serde(default)]
     base_url: Option<String>,
     #[serde(default)]
@@ -132,6 +174,16 @@ struct RawConfig {
 pub struct Config {
     /// ElevenLabs key from the file; when absent the key typed in the page is used.
     pub elevenlabs_api_key: Option<String>,
+    /// Text-to-speech voice and model of ElevenLabs (read by the ElevenLabs TTS
+    /// connector, which is not written yet).
+    #[allow(dead_code)]
+    pub elevenlabs_voice_id: Option<String>,
+    #[allow(dead_code)]
+    pub elevenlabs_model_id: String,
+    /// The selected TTS engine (the page speaks with Pocket TTS until the
+    /// ElevenLabs connector exists).
+    #[allow(dead_code)]
+    pub tts_provider: TtsProvider,
     pub llm_engines: Vec<LlmEngine>,
     pub system_prompt: Option<String>,
     pub llm_timeout_secs: u32,
@@ -144,7 +196,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self::from_raw(RawConfig::default())
+        Self::from_raw(RawConfig::default()).expect("the default configuration is valid")
     }
 }
 
@@ -231,7 +283,13 @@ fn dedup_by_id<T>(items: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
 }
 
 impl Config {
-    fn from_raw(raw: RawConfig) -> Self {
+    fn from_raw(raw: RawConfig) -> Result<Self, String> {
+        let tts_provider = match non_blank(raw.tts.provider) {
+            None => TtsProvider::default(),
+            Some(id) => TtsProvider::from_id(&id).ok_or_else(|| {
+                format!("tts.provider inconnu : « {id} » (attendu : pocket ou elevenlabs)")
+            })?,
+        };
         let engines = raw
             .llm
             .engines
@@ -252,8 +310,12 @@ impl Config {
             .voices
             .map(|voices| dedup_by_id(voices, |voice| &voice.id))
             .unwrap_or_else(builtin_voices);
-        Self {
+        Ok(Self {
             elevenlabs_api_key: non_blank(raw.elevenlabs.api_key),
+            elevenlabs_voice_id: non_blank(raw.elevenlabs.voice_id),
+            elevenlabs_model_id: non_blank(raw.elevenlabs.model_id)
+                .unwrap_or_else(|| DEFAULT_ELEVENLABS_MODEL.to_owned()),
+            tts_provider,
             llm_engines: dedup_by_id(engines, |engine| &engine.id),
             system_prompt: non_blank(raw.llm.system_prompt),
             llm_timeout_secs: raw
@@ -269,58 +331,17 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_VAD_MODEL.to_owned()),
             smart_turn_model: non_blank(raw.turn.smart_turn_model)
                 .unwrap_or_else(|| DEFAULT_SMART_TURN_MODEL.to_owned()),
-        }
+        })
     }
 }
 
 /// Parses the configuration file. Unknown fields are ignored; invalid entries
-/// (blank id, base URL or model, duplicate id) are dropped.
+/// (blank id, base URL or model, duplicate id) are dropped; an unknown
+/// `tts.provider` is an error.
 pub fn parse_config(json: &str) -> Result<Config, String> {
     serde_json::from_str::<RawConfig>(json)
-        .map(Config::from_raw)
         .map_err(|error| format!("configuration illisible : {error}"))
-}
-
-/// What happened when the page loaded its configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigSource {
-    /// Not loaded yet.
-    Loading,
-    /// `local/config.local.json` was read.
-    File,
-    /// No local file: built-in lists, no LLM engine.
-    Missing,
-    /// The file exists but could not be read.
-    Invalid(String),
-}
-
-/// Fetches and parses `local/config.local.json`. A missing file gives the
-/// default configuration.
-pub async fn load() -> (Config, ConfigSource) {
-    let response = gloo_net::http::Request::get(CONFIG_URL)
-        .cache(web_sys::RequestCache::NoStore)
-        .send()
-        .await;
-    // Trunk's dev server answers a missing file with `index.html`.
-    let response = match response {
-        Ok(response)
-            if response.ok()
-                && !response
-                    .headers()
-                    .get("content-type")
-                    .is_some_and(|value| value.contains("text/html")) =>
-        {
-            response
-        }
-        Ok(_) | Err(_) => return (Config::default(), ConfigSource::Missing),
-    };
-    match response.text().await.map_err(|error| error.to_string()) {
-        Ok(body) => match parse_config(&body) {
-            Ok(config) => (config, ConfigSource::File),
-            Err(error) => (Config::default(), ConfigSource::Invalid(error)),
-        },
-        Err(error) => (Config::default(), ConfigSource::Invalid(error)),
-    }
+        .and_then(Config::from_raw)
 }
 
 #[cfg(test)]
@@ -373,6 +394,29 @@ mod tests {
         assert_eq!(config.voices.len(), 1);
         assert_eq!(config.tts_base_url, "http://localhost:8000");
         assert_eq!(config.elevenlabs_api_key.as_deref(), Some("placeholder"));
+    }
+
+    #[test]
+    fn reads_the_provider_and_the_elevenlabs_settings() {
+        let config = parse_config(
+            r#"{"elevenlabs":{"voice_id":" abc ","model_id":"eleven_v3"},
+                "tts":{"provider":"ElevenLabs"}}"#,
+        )
+        .expect("valid");
+        assert_eq!(config.tts_provider, TtsProvider::ElevenLabs);
+        assert_eq!(config.tts_provider.id(), "elevenlabs");
+        assert_eq!(config.elevenlabs_voice_id.as_deref(), Some("abc"));
+        assert_eq!(config.elevenlabs_model_id, "eleven_v3");
+        let default = Config::default();
+        assert_eq!(default.tts_provider, TtsProvider::Pocket);
+        assert_eq!(default.elevenlabs_voice_id, None);
+        assert_eq!(default.elevenlabs_model_id, DEFAULT_ELEVENLABS_MODEL);
+    }
+
+    #[test]
+    fn an_unknown_provider_is_an_error() {
+        let error = parse_config(r#"{"tts":{"provider":"azure"}}"#).expect_err("unknown");
+        assert!(error.contains("tts.provider"), "{error}");
     }
 
     #[test]

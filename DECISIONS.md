@@ -6,6 +6,53 @@ Format: `D-<date>-<n>`, title, then Decision, Why, Alternatives rejected, Source
 
 ---
 
+## 2026-12-04: Local dev proxy and configuration API
+
+Mad gave BB8 full autonomy on this work (2026-12-04, 10:20): every point below was decided by BB8 and is listed in the commit message. Context: the browser-only principle, the dev-only proxy and the ElevenLabs-shaped protocol recorded in `AGENTS.md` ("Target architecture").
+
+### D-2026-12-04-6. The page reads the configuration from the proxy, and falls back to the static file
+
+- **Decision.** The page first calls `GET /api/v1/voicemesh/config`. Trunk forwards `/api/` to the proxy (`Trunk.toml`), so the call is same-origin. If no proxy answers (or Trunk answers with `index.html`), it reads `local/config.local.json` from the bundle as before. The "Configuration" panel shows an editor (a JSON text area with "Enregistrer" and "Recharger") only when the proxy served the configuration; a saved configuration is applied at once (engines, Scribe models, voices, TTS base URL).
+- **Why.** `just serve` and a static `dist/` keep working without the proxy; the page needs no CORS because the proxy is reached through Trunk, so no other website can read the keys that `GET` returns.
+- **Alternatives rejected.** The page calling `http://127.0.0.1:8787` directly: needs CORS headers on a route that returns keys. Dropping the static file: breaks `just serve` and the milestone 1 behaviour.
+- **Source.** `src/config_fetch.rs`, `src/ui.rs`, `Trunk.toml`.
+
+### D-2026-12-04-5. The dev proxy listens on loopback only and returns keys in clear
+
+- **Decision.** The proxy refuses a non-loopback `--listen`; every request must carry a local `Host` (DNS rebinding) and, if present, a local `Origin`; `PUT` needs `Content-Type: application/json` (a browser then preflights it); the file is written with mode 600. `GET` returns the file as saved, **keys included**, and the page needs them (it mints the Scribe token and calls the LLM with them).
+- **Why.** The proxy is local and dev-only (Mad, 2026-12-04), so a masked `GET` would only make the editor and the page more complex: a masked key would have to be merged back on `PUT`. The checks are a few lines and close the cheap attacks from a web page in the same browser.
+- **Alternatives rejected.** Masking keys in `GET` (needs merge logic, the page needs the real key anyway). An authentication token (nothing to protect it with in a dev setup).
+- **Source.** `proxy/src/lib.rs`.
+
+### D-2026-12-04-4. The configuration loads at startup; a `PUT` applies at once; a hand edit needs a restart
+
+- **Decision.** The proxy loads and validates the file at start-up and keeps it in memory (a missing file is `{}`; an invalid file stops the proxy with a clear message). `PUT` validates, writes the file atomically (temporary file, then rename), then updates the memory. There is no file watcher: after editing `local/config.local.json` by hand, restart `just dev`, or reload the page after a `PUT` from the editor.
+- **Why.** The simplest approach that is consistent: one writer (the proxy), no watcher dependency, no half-read file. Editing from the page, which is the new way, is instant anyway.
+- **Alternatives rejected.** Hot reload with a file watcher (a dependency and races with the proxy's own writes for no gain). Reading the file on every request (simple too, but an invalid hand edit would then break a running session instead of failing at start).
+- **Source.** `proxy/src/lib.rs` (`ConfigStore`).
+
+### D-2026-12-04-3. The schema has one definition: the page's `config.rs`, included by the proxy
+
+- **Decision.** `src/config.rs` is pure (no browser API; the fetching moved to `src/config_fetch.rs`) and the proxy includes it with `#[path]` to validate a `PUT` body with the page's own parser. A body is accepted if it is a JSON object that `parse_config` accepts; an unknown `tts.provider` is an error, as is a wrongly typed field. Unknown fields are kept and ignored, and the text is saved exactly as sent (no re-serialisation, so formatting and key order stay). The schema gains `tts.provider` (`pocket` or `elevenlabs`, default `pocket`) and `elevenlabs.voice_id` / `elevenlabs.model_id` (default `eleven_flash_v2_5`); they are parsed and validated but the page still speaks with Pocket TTS until the ElevenLabs connector exists.
+- **Why.** A second schema in the proxy would drift from the page's. The ElevenLabs field names (`voice_id`, `model_id`) are those of its text-to-speech API. A common crate would be cleaner but is more than this step needs.
+- **Alternatives rejected.** TOML (a second parser in the page, and the existing `local/config.local.json` convention, the `just secrets` check and the example would all change). A JSON Schema file (another tool for the same checks). Validating in the page only (the proxy could then save a file that fails at the next start).
+- **Source.** `src/config.rs`, `proxy/src/lib.rs`, `local/config.example.json`.
+
+### D-2026-12-04-2. The configuration route follows the ElevenLabs conventions: `/v1/voicemesh/config`
+
+- **Decision.** `GET` and `PUT /v1/voicemesh/config`, JSON bodies, and errors shaped like ElevenLabs': `{"detail": {"status": "invalid_configuration", "message": "…"}}`, with 422 for an invalid body (415 for a wrong content type, 403 for a non-local caller, 500 if the file cannot be written). ElevenLabs has no configuration route, so only the conventions apply here: the `/v1/` prefix, the `detail` envelope and the status codes. The ElevenLabs routes themselves (`/v1/text-to-speech/{voice_id}/stream`, `/v1/single-use-token/realtime_scribe`, the Scribe WebSocket) are not proxied yet.
+- **Why.** Mad's decision: no custom protocol; the rest of the proxy API will sit under the same `/v1/` prefix.
+- **Source.** `proxy/src/lib.rs`; ElevenLabs API reference.
+
+### D-2026-12-04-1. The dev proxy is a Rust workspace member, `proxy/`, built with axum
+
+- **Decision.** A second crate, `voicemesh-proxy` (axum 0.8 on tokio, `http1` and `json` features only), a workspace member next to the page crate, so it never goes through the WASM target. `just proxy` runs it (default `127.0.0.1:8787`, file `local/config.local.json`, overridable with `--listen`, `--config` or `VOICEMESH_CONFIG`); `just dev` builds it, starts it with Pocket TTS and Trunk, and stops it on Ctrl+C. `just check` and `just test` now cover the whole workspace (host lints and tests), while the browser lint stays on the page crate. `local/config.local.json` stays the one configuration file, git-ignored as before.
+- **Why.** The ElevenLabs-shaped API routes still to come (streaming TTS, token minting, a WebSocket relay) need an async streaming server, which axum gives; a synchronous micro server would be replaced soon. It stays small and local.
+- **Alternatives rejected.** Extending Trunk's `[[proxy]]` (cannot save a file). A script in another language (the project is Rust, with `pcm-worklet.js` as the only JavaScript file).
+- **Source.** `proxy/`, `justfile`, `Cargo.toml`.
+
+---
+
 ## 2026-12-03: Milestone 2 conversation loop
 
 Points marked **(Mad to confirm)** were left open by `JALON_2.md` and decided by BB8 with the smallest reasonable choice; they are listed in the pull request.

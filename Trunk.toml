@@ -24,3 +24,12 @@ rewrite = "/pocket-tts/"
 [[proxy]]
 backend = "https://api.z.ai/api/coding/paas/v4/"
 rewrite = "/zai-coding/"
+
+# The VoiceMesh dev proxy (`voicemesh-proxy`, started by `just dev`, 127.0.0.1:8787)
+# serves and saves the configuration: the page calls
+# http://localhost:8080/api/v1/voicemesh/config, same-origin, so the proxy needs
+# no CORS header and no other website can read the keys it returns. Its routes
+# follow the ElevenLabs API conventions (`/v1/`, JSON, `{"detail": …}` errors).
+[[proxy]]
+backend = "http://127.0.0.1:8787/"
+rewrite = "/api/"

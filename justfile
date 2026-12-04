@@ -3,14 +3,27 @@
 default:
     @just --list
 
-# Serve the app locally with live reload (microphone works on localhost), with Pocket TTS on port 8000.
-# Starts Pocket TTS 4.0.1 unless one already answers `GET /health` on port 8000, waits for it to be healthy
-# (up to 3 minutes: the first start downloads the model), then starts Trunk; Ctrl+C stops both.
+# Serve the app locally with live reload (microphone works on localhost), with the dev proxy on port 8787
+# and Pocket TTS on port 8000.
+# Starts the dev proxy (configuration API, `just proxy`) and Pocket TTS 4.0.1 unless one already answers
+# `GET /health` on port 8000, waits for it to be healthy (up to 3 minutes: the first start downloads the
+# model), then starts Trunk; Ctrl+C stops everything it started.
 # Needs `curl`, and `uvx` (from uv) unless a Pocket TTS already runs. Extra arguments go to `trunk serve`.
 dev *args:
     #!/usr/bin/env bash
     set -euo pipefail
     health() { curl --silent --fail --max-time 2 --output /dev/null http://localhost:8000/health; }
+    pids=()
+    cleanup() {
+        for pid in "${pids[@]}"; do
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        done
+    }
+    trap cleanup EXIT
+    cargo build --quiet --package voicemesh-proxy
+    target/debug/voicemesh-proxy &
+    pids+=($!)
     if health; then
         echo "Pocket TTS already answers on port 8000: reusing it (its language and voice catalogue may differ from the --language french used here)."
     else
@@ -20,7 +33,7 @@ dev *args:
         fi
         uvx pocket-tts@4.0.1 serve --language french &
         tts=$!
-        trap 'kill "$tts" 2>/dev/null || true; wait "$tts" 2>/dev/null || true' EXIT
+        pids+=("$tts")
         echo "Waiting for Pocket TTS on port 8000 (the first start downloads the model)..."
         for _ in $(seq 180); do
             health && break
@@ -37,7 +50,12 @@ dev *args:
     fi
     trunk serve {{args}}
 
-# Serve the app locally without starting Pocket TTS.
+# Run the local dev proxy alone on 127.0.0.1:8787: it serves and saves local/config.local.json
+# (GET and PUT /v1/voicemesh/config). Development only. Extra arguments: --config FILE, --listen ADDR.
+proxy *args:
+    cargo run --quiet --package voicemesh-proxy -- {{args}}
+
+# Serve the app locally without starting the dev proxy or Pocket TTS (run `just proxy` beside it to edit the configuration from the page).
 serve *args:
     trunk serve {{args}}
 
@@ -49,16 +67,16 @@ build:
 fmt:
     cargo fmt --all
 
-# Run the unit tests (host target).
+# Run the unit tests (host target): the page crate and the dev proxy.
 test:
-    cargo test
+    cargo test --workspace
 
-# Format check, secrets check, lints for the host and the browser target, tests, then a debug Trunk build (covers index.html and the worklet copy).
+# Format check, secrets check, lints for the host (page and proxy) and the browser target (page), tests, then a debug Trunk build (covers index.html and the worklet copy).
 check: secrets
     cargo fmt --all --check
-    cargo clippy --all-targets -- -D warnings
-    cargo clippy --target wasm32-unknown-unknown -- -D warnings
-    cargo test
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --package voicemesh --target wasm32-unknown-unknown -- -D warnings
+    cargo test --workspace
     trunk build
 
 # Audit the dependencies with cargo-deny: advisories, licenses, bans, sources. Needs the network.

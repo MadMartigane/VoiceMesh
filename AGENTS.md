@@ -46,10 +46,11 @@ The version is `[package] version` in `Cargo.toml` (SemVer). Never edit it by ha
 
 ## Secrets
 
-Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys live in `local/config.local.json`, which is git-ignored, as are the models in `local/models/`; only `local/config.example.json` (placeholders, no key) and `local/README.md` are committed. Without a key in the config, the ElevenLabs key typed in the page stays in the browser (`localStorage`). `just check` runs `just secrets`, which fails if a local file is tracked or a tracked file looks like it holds a key. `.env` files are git-ignored. Never publish `dist/`: it holds a copy of `local/`. Do not paste a real key in a test, a log or a pull request.
+Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys live in `local/config.local.json`, which is git-ignored, as are the models in `local/models/`; only `local/config.example.json` (placeholders, no key) and `local/README.md` are committed. The dev proxy (`proxy/`) serves and saves that file; its `GET /v1/voicemesh/config` returns the keys in clear, which is accepted because the proxy is local, dev-only and listens on `127.0.0.1` only. Without a key in the config, the ElevenLabs key typed in the page stays in the browser (`localStorage`). `just check` runs `just secrets`, which fails if a local file is tracked or a tracked file looks like it holds a key. `.env` files are git-ignored. Never publish `dist/`: it holds a copy of `local/`. Do not paste a real key in a test, a log or a pull request.
 
 ## Platform constraints
 
+- The dev proxy (`proxy/`, crate `voicemesh-proxy`, axum) is a workspace member that never targets WebAssembly. `just proxy` runs it alone, `just dev` starts it with Pocket TTS and Trunk. It listens on `127.0.0.1:8787`, which Trunk forwards `/api/` to, and serves `GET` and `PUT /v1/voicemesh/config`: the configuration is loaded at start-up, a `PUT` is validated with the page's own parser (`src/config.rs`, shared by `#[path]`) then written atomically and applied at once, and a hand edit of the file needs a restart. Its API follows the ElevenLabs conventions (`/v1/`, JSON, `{"detail": …}` errors); never invent a custom protocol. Development only, no production hosting (Mad, 2026-12-04).
 - A browser needs a user gesture to start audio: create or resume the `AudioContext` inside the click handler of the Start button.
 - A browser cannot set headers on a WebSocket: Scribe is opened with a single-use token (`sutkn_…`, valid 15 minutes, consumed on first use) in the `token` query parameter, never with the API key.
 - The microphone needs a secure context: `localhost` or HTTPS.
@@ -79,6 +80,6 @@ Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys 
 
 ## Verification
 
-Run `just check` before every commit. It runs formatting, the lints for the host and the browser target, the tests, then a debug Trunk build. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone, a real ElevenLabs key, a configured LLM engine or a running Pocket TTS server cannot be run by an agent: say so in the pull request and describe what Mad should see.
+Run `just check` before every commit. It runs formatting, the lints for the host (the page and the proxy) and the browser target (the page), the tests of the whole workspace, then a debug Trunk build. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone, a real ElevenLabs key, a configured LLM engine or a running Pocket TTS server cannot be run by an agent: say so in the pull request and describe what Mad should see.
 Never use `git commit --no-verify` without the user's approval.
 The pre-commit hook in `.githooks/pre-commit` runs `just audit` (cargo-deny). It needs network access. Enable it with `git config core.hooksPath .githooks`.
