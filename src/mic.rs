@@ -1,9 +1,11 @@
 //! Microphone capture: `getUserMedia`, an `AudioContext` and the PCM worklet.
 //!
-//! The worklet (`pcm-worklet.js`, the only JavaScript file) posts 100 ms buffers of
-//! 16 kHz mono signed 16-bit little-endian PCM; they are handed to a callback.
+//! The worklet (`pcm-worklet.js`, the only JavaScript file) posts mono Float32
+//! blocks at the device's sample rate; [`Resampler`] turns them into 16 kHz
+//! samples, which are handed to a callback.
 
-use js_sys::{ArrayBuffer, Object, Promise, Reflect, Uint8Array};
+use crate::resample::{OUTPUT_RATE, Resampler};
+use js_sys::{ArrayBuffer, Float32Array, Object, Promise, Reflect};
 use leptos::prelude::window;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -18,8 +20,8 @@ const WORKLET_URL: &str = "pcm-worklet.js";
 /// Name the worklet registers its processor under.
 const WORKLET_NAME: &str = "pcm-worklet";
 
-/// Sample rate of the PCM produced by the worklet.
-pub const SAMPLE_RATE: u32 = 16_000;
+/// Sample rate of the samples handed to the callback.
+pub const SAMPLE_RATE: u32 = OUTPUT_RATE;
 
 /// An open microphone. Dropping it does not release the microphone: call [`Mic::stop`].
 pub struct Mic {
@@ -68,11 +70,12 @@ fn stop_tracks(stream: &MediaStream) {
 }
 
 impl Mic {
-    /// Opens the microphone and starts delivering PCM chunks to `on_chunk`.
+    /// Opens the microphone and starts delivering 16 kHz mono samples (-1.0 to
+    /// 1.0, about 20 ms at a time) to `on_samples`.
     ///
     /// Call it from a click handler: the `AudioContext` is created before the
     /// first `await`, while the browser still counts the user gesture.
-    pub async fn open(on_chunk: impl FnMut(Vec<u8>) + 'static) -> Result<Self, String> {
+    pub async fn open(on_samples: impl FnMut(Vec<f32>) + 'static) -> Result<Self, String> {
         let context = AudioContext::new().map_err(describe)?;
         // Ask for the context to start right now, still inside the user gesture
         // (Safari may refuse a `resume()` issued after an `await`). The result is
@@ -85,7 +88,7 @@ impl Mic {
                 return Err(error);
             }
         };
-        match Self::wire(&context, started, &stream, on_chunk).await {
+        match Self::wire(&context, started, &stream, on_samples).await {
             Ok((source, node, sink, on_message)) => Ok(Self {
                 context,
                 stream,
@@ -120,7 +123,7 @@ impl Mic {
         context: &AudioContext,
         started: Promise,
         stream: &MediaStream,
-        mut on_chunk: impl FnMut(Vec<u8>) + 'static,
+        mut on_samples: impl FnMut(Vec<f32>) + 'static,
     ) -> Result<
         (
             MediaStreamAudioSourceNode,
@@ -142,9 +145,14 @@ impl Mic {
             .create_media_stream_source(stream)
             .map_err(describe)?;
         let node = AudioWorkletNode::new(context, WORKLET_NAME).map_err(describe)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut resampler = Resampler::new(context.sample_rate().round() as u32);
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             if let Ok(buffer) = event.data().dyn_into::<ArrayBuffer>() {
-                on_chunk(Uint8Array::new(&buffer).to_vec());
+                let samples = resampler.process(&Float32Array::new(&buffer).to_vec());
+                if !samples.is_empty() {
+                    on_samples(samples);
+                }
             }
         });
         node.port()
@@ -175,23 +183,34 @@ impl Mic {
     }
 }
 
-/// Root mean square of a PCM chunk (signed 16-bit little-endian), from 0.0
-/// (silence) to 1.0 (full scale). Drives the level meter and the silence chrono.
-pub fn rms_level(pcm: &[u8]) -> f32 {
-    let mut sum = 0.0_f64;
-    let mut count = 0_u32;
-    for pair in pcm.as_chunks::<2>().0 {
-        let sample = f64::from(i16::from_le_bytes(*pair)) / 32768.0;
-        sum += sample * sample;
-        count += 1;
-    }
-    if count == 0 {
+/// Root mean square of samples (-1.0 to 1.0), from 0.0 (silence) to 1.0 (full
+/// scale). Drives the level meter and the silence chrono.
+pub fn rms_level(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
         return 0.0;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    let sum: f64 = samples.iter().map(|s| f64::from(*s).powi(2)).sum();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     {
-        (sum / f64::from(count)).sqrt() as f32
+        (sum / samples.len() as f64).sqrt() as f32
     }
+}
+
+/// Converts samples (-1.0 to 1.0) to signed 16-bit little-endian PCM, the format
+/// Scribe receives (`pcm_16000`).
+pub fn to_pcm16(samples: &[f32]) -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(samples.len() * 2);
+    for sample in samples {
+        let clamped = sample.clamp(-1.0, 1.0);
+        let scaled = if clamped < 0.0 {
+            clamped * 32768.0
+        } else {
+            clamped * 32767.0
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        pcm.extend_from_slice(&(scaled.round() as i16).to_le_bytes());
+    }
+    pcm
 }
 
 #[cfg(test)]
@@ -200,21 +219,23 @@ mod tests {
 
     #[test]
     fn silence_has_no_level() {
-        assert_eq!(rms_level(&[0; 3200]), 0.0);
+        assert_eq!(rms_level(&[0.0; 1600]), 0.0);
         assert_eq!(rms_level(&[]), 0.0);
     }
 
     #[test]
     fn full_scale_square_wave_is_near_one() {
-        let mut pcm = Vec::new();
-        for _ in 0..100 {
-            pcm.extend_from_slice(&i16::MAX.to_le_bytes());
-        }
-        assert!(rms_level(&pcm) > 0.99);
+        assert!(rms_level(&[1.0, -1.0, 1.0, -1.0]) > 0.99);
     }
 
     #[test]
-    fn ignores_a_trailing_odd_byte() {
-        assert_eq!(rms_level(&[0, 0, 7]), 0.0);
+    fn pcm16_is_little_endian_and_clamped() {
+        assert_eq!(to_pcm16(&[0.0]), vec![0, 0]);
+        assert_eq!(to_pcm16(&[1.0]), i16::MAX.to_le_bytes().to_vec());
+        assert_eq!(to_pcm16(&[-1.0]), i16::MIN.to_le_bytes().to_vec());
+        assert_eq!(
+            to_pcm16(&[2.0, -2.0]),
+            [i16::MAX.to_le_bytes(), i16::MIN.to_le_bytes()].concat()
+        );
     }
 }

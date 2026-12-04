@@ -1,10 +1,19 @@
-//! VoiceMesh, milestone 1: microphone to ElevenLabs Scribe v3 Live, with the
-//! partial and committed transcripts on screen. No LLM and no TTS yet.
+//! VoiceMesh, milestone 2: microphone to ElevenLabs Scribe, the committed text
+//! to an OpenAI-compatible LLM, and the reply read aloud by a TTS engine.
 
+mod config;
+mod conversation;
+mod http;
+mod llm;
+mod mel;
 mod mic;
+mod resample;
 mod scribe;
 mod settings;
+mod timer;
 mod token;
+mod tts;
+mod turn;
 mod ui;
 
 fn main() {

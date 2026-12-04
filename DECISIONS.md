@@ -6,6 +6,106 @@ Format: `D-<date>-<n>`, title, then Decision, Why, Alternatives rejected, Source
 
 ---
 
+## 2026-12-03: Milestone 2 conversation loop
+
+Points marked **(Mad to confirm)** were left open by `JALON_2.md` and decided by BB8 with the smallest reasonable choice; they are listed in the pull request.
+
+### D-2026-12-03-23. Smart Turn runs on the fp32 graph, in WebAssembly, on the main thread (Mad to confirm)
+
+- **Decision.** Smart Turn v3.2 runs with tract 0.23.11 in the page, from `smart-turn-v3.2-gpu.onnx` (fp32, 32 MB), not the int8 `smart-turn-v3.2-cpu.onnx` (8 MB). Inference runs on the main thread, once per pause. `simd128` is enabled for the wasm target (`.cargo/config.toml`).
+- **Why.** Once optimized by tract, the int8 graph gives wrong probabilities (0.28 instead of 0.97 from onnxruntime on the same input); the unoptimized int8 graph is right but slower than the optimized fp32 one. The fp32 graph matches onnxruntime (0.8497 vs 0.8497). Measured on BB8's machine in headless Chrome (release build): model load 0.24 s, one Smart Turn inference 260 to 290 ms, features 4 ms, one VAD frame (32 ms of audio) 0.35 ms. So Smart Turn adds about 0.3 s after the 200 ms pause, far from the 12 ms announced for onnxruntime on CPU; the page freezes during that time.
+- **Alternatives rejected.** The int8 graph: wrong results. onnxruntime-web: a JavaScript dependency, against the single-JS-file rule. A Web Worker: possible next step if the freeze is felt, but it needs a second wasm entry point and more code.
+- **Source.** `src/turn.rs`, test `models_match_onnxruntime` (`just test-models`); reference values from the official onnxruntime and transformers feature extractor.
+
+### D-2026-12-03-22. Turn-taking parameters follow Pipecat's defaults
+
+- **Decision.** Silero VAD threshold 0.7 on 32 ms frames; speech starts after 6 voiced frames (~0.2 s) and a pause after 6 silent frames (~0.2 s); at each pause Smart Turn gets the last 8 s of the turn (with ~0.2 s before speech start), and the turn ends if its probability is at least 0.5; otherwise the turn ends anyway after ~3 s of silence. The VAD state is reset every 5 s of audio, as in Silero's reference code.
+- **Why.** These are the values of Pipecat's `SileroVADAnalyzer` and `LocalSmartTurnAnalyzerV3`; tuning comes after Mad's listening tests.
+- **Source.** `src/turn.rs` (`TurnParams`), Pipecat and Smart Turn repositories.
+
+### D-2026-12-03-21. Local turn-taking drives Scribe in manual commit; Scribe's VAD is the fallback (Mad to confirm)
+
+- **Decision.** In the "Locale" mode the Scribe session opens with `commit_strategy=manual`, and the page sends `commit: true` when the local detector ends the turn. A menu switches to "Repli : VAD de Scribe" (`commit_strategy=vad`, as in milestone 1); the page also falls back to it at start, with the reason shown, when the models are missing or fail to load. Barge-in: in local mode, speech detected by the VAD while the reply plays; in fallback mode, a non-empty partial transcript. A mode change applies at the next session.
+- **Why.** The documentation says manual commit is the strategy for an external turn detector; manual mode still auto-commits after about 36 s of uncommitted audio. Keeping the fallback lets milestone 2 work without the models.
+- **Arrêter in fallback mode.** The documentation describes `commit: true` only for manual sessions, and whether a `vad` session accepts it cannot be tried without a key. So in a `vad` session Arrêter never sends `commit: true`: it sends the audio left followed by 0.6 s of silence (twice the 0.3 s threshold), which the server's VAD commits by its documented behaviour; the 3 s limit of Arrêter still applies (review of PR #3).
+- **Uncertain.** Whether the server's VAD commits on silence sent faster than real time; whether a commit on a segment shorter than 2 s returns text. Not testable without a key.
+- **Source.** Scribe guide "Transcripts and commit strategies"; `src/scribe.rs`, `src/ui.rs`.
+
+### D-2026-12-03-20. The models are downloaded, pinned and checked, never committed
+
+- **Decision.** `just models` downloads `silero_vad_16k_op15.onnx` (Silero VAD, commit `446da2a`, MIT) and `smart-turn-v3.2-gpu.onnx` (Smart Turn v3, Hugging Face revision `f766f81`, BSD-2-Clause) into `local/models/` and checks their SHA-256. The op15 Silero graph is used because it has no `If` operator.
+- **Why.** Licenses checked on 2026-12-03 (Silero `LICENSE` file: MIT; Smart Turn model card and repository: BSD-2-Clause). Large binary files do not belong in the repository.
+- **Source.** `justfile`, `local/README.md`.
+
+### D-2026-12-03-19. Whisper features computed in Rust
+
+- **Decision.** `src/mel.rs` reproduces the transformers `WhisperFeatureExtractor` used by Smart Turn: 8 s window (left-padded with zeros), normalization, 400-point FFT, hop 160, 80 Slaney mel bands, log10, clamp at max − 8, then (x + 4) / 4.
+- **Why.** Smart Turn expects exactly these features; tests compare them with the Python values to 1e-3.
+- **Source.** `src/mel.rs` tests; Smart Turn `inference.py`.
+
+### D-2026-12-03-18. The interrupted reply stays in the history; history restarts at each Start
+
+- **Decision.** On barge-in, the voice stops, the LLM stream is aborted, and the partial reply is kept in the history with "[…interrompu]". The same applies when the stream fails or times out midway (error line shown, then the cut reply kept), so that the history matches what was shown and heard. Pressing Démarrer starts a new conversation.
+- **Why.** The model then knows what the user heard. A new session is a new conversation for a POC.
+- **Source.** `src/conversation.rs`.
+
+### D-2026-12-03-17. Timeouts: LLM 30 s, Arrêter 3 s
+
+- **Decision.** An LLM call without an answer after `llm.timeout_secs` (30 s by default) is aborted and an error line is shown. Arrêter waits for the last `committed_transcript` at most 3 s, then closes the microphone and the socket.
+- **Why.** `JALON_2.md` asks for a maximum delay, without a value; these keep a slow reasoning model usable and a stop that feels immediate.
+- **Source.** `src/config.rs`, `src/ui.rs`.
+
+### D-2026-12-03-16. Streaming LLM reply, read sentence by sentence (Mad to confirm)
+
+- **Decision.** The LLM is called with `stream: true` (server-sent events; a non-streamed JSON answer is also accepted). The text is cut into sentences as it arrives (at least 12 characters, cut after `.`, `!`, `?`, `…` or a newline), Markdown marks are removed, and each sentence is sent to Pocket TTS in turn while the previous one plays. Only the LLM reply is read, never the user's transcript. A default French system prompt asks for short spoken answers without Markdown; `llm.system_prompt` in the config replaces it.
+- **Why.** The first sound comes after the first sentence, not after the whole reply. `JALON_2.md` leaves streaming open and says the transcript is "probably" not read any more.
+- **Source.** `src/llm.rs`, `src/tts.rs`.
+
+### D-2026-12-03-15. Voice list in the configuration, filtered by language (Mad to confirm)
+
+- **Decision.** The voices come from `tts.voices` in the config, or a built-in list of the Pocket TTS catalogue (estelle first, French). Each voice has a language (the speaker's own); the language menu lists French first, then the others, then "Toutes les langues". A voice change applies at the next sentence. Pocket TTS loads one language model at a time, so with `--language french` every voice speaks French with its own timbre; the language filter only sorts the voices by the speaker's language. The menu is therefore labelled « Voix par langue d'origine », with a hint that the spoken language is the server's `--language` (review of PR #3).
+- **Why.** `pocket-tts serve` has no endpoint that lists voices (checked in its source on 2026-12-03).
+- **Source.** `src/config.rs`, `src/settings.rs`.
+
+### D-2026-12-03-14. Pocket TTS is reached through a Trunk proxy
+
+- **Decision.** `Trunk.toml` proxies `/pocket-tts/` to `http://localhost:8000/`; the page posts `text` and `voice_url` (a catalogue voice name) as multipart form data to `/pocket-tts/tts` and plays the streamed WAV (mono, 16-bit, 24 kHz) as it arrives.
+- **Why.** The server's CORS only allows `http://localhost:3000` and kyutai.org; the proxy makes it same-origin. Contract read in the Pocket TTS source (`POST /tts`, `GET /health`) and checked against a fake server, not against the real model.
+- **Alternatives rejected.** Running Pocket TTS on port 3000: blocks that port and couples two servers. Patching Pocket TTS: not ours.
+- **Source.** `Trunk.toml`, `src/tts.rs`.
+
+### D-2026-12-03-13. TTS engine: Kyutai Pocket TTS on Mad's machine (Mad to confirm)
+
+- **Decision.** Replies are read by Pocket TTS (`pocket-tts serve --language french`), not by Eleven v4 Turbo.
+- **Why.** `JALON_2.md` reopened the TTS choice and recommended Pocket TTS (open weights, official French, streaming, audio stays on the machine); Mad's instruction for this milestone was to go with it. `BRIEF.md` keeps its original decision with an update note. Weights are CC BY 4.0, with a no-voice-cloning-without-consent clause; only catalogue voices are used.
+- **Source.** `JALON_2.md`, "Choix du moteur TTS".
+
+### D-2026-12-03-12. Scribe model from a list in the configuration
+
+- **Decision.** The Scribe model menu lists `scribe.models` from the config, or `scribe_v3_live` and `scribe_v2_realtime` built in. A change applies at the next session (no reconnection during a session).
+- **Why.** No ElevenLabs endpoint lists the realtime transcription models (checked by `JALON_2.md`). `JALON_2.md` allows "the next session".
+- **Source.** `src/config.rs`, `src/scribe.rs`.
+
+### D-2026-12-03-11. Every menu switches immediately, persists, and falls back
+
+- **Decision.** The LLM engine, Scribe model, voice language, voice and end-of-turn mode menus save their choice in `localStorage` (`voicemesh.llm.engine.v1`, `voicemesh.scribe.model.v1`, `voicemesh.tts.language.v1`, `voicemesh.tts.voice.v1`, `voicemesh.turn.mode.v1`). A saved value that is no longer in the list is replaced by the first entry. The next LLM turn uses the engine selected at that moment. There is no fixed default engine: the first engine of the config is selected.
+- **Source.** `src/settings.rs`, `src/ui.rs`.
+
+### D-2026-12-03-10. Runtime configuration in `local/config.local.json`; keys live there (Mad to confirm)
+
+- **Decision.** The page reads `local/config.local.json` at start-up (copied by Trunk with the `local/` folder). It holds the LLM engines (`id`, `label`, `base_url`, `model`, optional `api_key`, sent as `Authorization: Bearer`), the optional ElevenLabs key, the Scribe models, the TTS URL and voices, and the model paths. The file and `local/models/` are git-ignored; `local/config.example.json` holds placeholders only; `just secrets` (run by `just check`) fails if a local file is tracked or a tracked file looks like it holds a key. When the config has an ElevenLabs key it wins and the page field is disabled; otherwise the page field of milestone 1 (D-2026-12-03-4) still works.
+- **Why.** `JALON_2.md` says endpoints and keys stay in the config, not in the interface, without rewriting D-2026-12-03-4; the admin page and encryption remain out of scope. Keeping the page field avoids breaking milestone 1.
+- **Consequence.** The keys are served in clear to the browser and copied into `dist/local/` (git-ignored): `dist/` must never be published. This is no worse than the plain `localStorage` of D-2026-12-03-4, but the admin page with encryption is still to come.
+- **Source.** `src/config.rs`, `local/README.md`, `JALON_2.md` "À vérifier".
+
+### D-2026-12-03-9. The anti-aliasing filter is in Rust, not in the worklet (Mad to confirm)
+
+- **Decision.** `pcm-worklet.js` now only mixes to mono and posts 1 024-sample float blocks at the device rate. `src/resample.rs` resamples to 16 kHz with a windowed-sinc low-pass (Kaiser, β ≈ 7.86, cutoff 7.2 kHz, kernel half-width of 24 periods of the lower rate); the output does not depend on the block size. This replaces the box filter of D-2026-12-03-5 and the linear interpolation for devices under 16 kHz.
+- **Why.** `JALON_2.md` places the filter in `pcm-worklet.js` but asks for its tests to run in `just check` without a browser: in Rust they do. The local VAD and Smart Turn need the 16 kHz float samples in Rust anyway. Tests: speech band flat within ±0.2 dB at 44.1 and 48 kHz, energy above 8.5 kHz attenuated by more than 60 dB, against the old box filter.
+- **Source.** `src/resample.rs`, `JALON_2.md` step 2.
+
+---
+
 ## 2026-12-03: Milestone 1 skeleton
 
 ### D-2026-12-03-8. Scribe session verified against the ElevenLabs documentation
@@ -77,7 +177,7 @@ All dated 2026-12-03; the reasons are in `BRIEF.md`.
 - **Name:** VoiceMesh.
 - **Form:** small web app in the browser, hosted on Mad's machine; Rust + WebAssembly; Leptos with Trunk, like coach-tools.
 - **Loop:** microphone, speech detection, LLM through an OpenAI-compatible API, TTS reply. The LLM triggers no action: it is a conversational partner, not an agent. Provider and model are deliberately not chosen yet.
-- **ASR:** ElevenLabs Scribe v3 Live over a WebSocket (no WebRTC). **TTS:** ElevenLabs Eleven v4 Turbo, same key.
+- **ASR:** ElevenLabs Scribe v3 Live over a WebSocket (no WebRTC). **TTS:** ElevenLabs Eleven v4 Turbo, same key (replaced by Pocket TTS for milestone 2, see D-2026-12-03-13).
 - **End of turn:** automatic send after silence plus a grace period of about 300 ms, with a live subtitle; barge-in cuts the TTS voice immediately.
 - **Success criterion:** human feel (does the conversation feel natural), no numeric latency target; the on-screen chrono of milestone 1 is enough for now.
 - **Hand-off layer** (small fast model plus keyword delegation to the LLM): removed from the POC to keep it simple; everything goes to the LLM.

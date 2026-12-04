@@ -1,0 +1,5 @@
+# WebAssembly SIMD: tract's matrix kernels for wasm32 need `simd128` (supported by
+# current Chrome, Firefox and Safari 16.4+). Without it Smart Turn runs on the
+# generic, slower kernels.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

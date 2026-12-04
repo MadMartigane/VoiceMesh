@@ -4,13 +4,13 @@ Instructions for AI coding agents working on this repository.
 
 ## Project
 
-`VoiceMesh` is a proof of concept (POC) of a fluid voice conversation with an LLM, running entirely in the browser. The browser app is a complete conversation loop: microphone capture, speech detection, ElevenLabs Scribe v3 Live (speech to text) over a WebSocket, an LLM through an OpenAI-compatible API, and the reply played back with ElevenLabs TTS. The LLM triggers no real action: it is a conversational partner, not an agent. The functional source of truth is [`BRIEF.md`](BRIEF.md) (in French); the current step is [`JALON_1.md`](JALON_1.md).
+`VoiceMesh` is a proof of concept (POC) of a fluid voice conversation with an LLM, running entirely in the browser. The browser app is a complete conversation loop: microphone capture, ElevenLabs Scribe (speech to text) over a WebSocket, a local end-of-turn detection (Silero VAD plus Pipecat Smart Turn v3, in WebAssembly), an LLM through an OpenAI-compatible API, and the reply read aloud by Pocket TTS running on Mad's machine. The LLM triggers no real action: it is a conversational partner, not an agent. The functional source of truth is [`BRIEF.md`](BRIEF.md) (in French); the current step is [`JALON_2.md`](JALON_2.md).
 
 The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in client-side rendering, built with Trunk. One crate for milestone 1; split into a core crate only if it grows.
 
 ## Language
 
-- Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md` and `JALON_1.md` stay in French.
+- Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md`, `JALON_1.md`, `JALON_2.md` and `RULES.md` stay in French.
 - Talk with the user in the user's language.
 
 ## Working principle
@@ -22,8 +22,9 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 ## Branches
 
 - `main`: stable. Never commit to it directly, never push to it. Only a pull request from `develop` to `main` is allowed to ship to production.
-- `develop`: the integration branch. Every feature branch is created from `develop` and merged into `develop`.
+- `develop`: the integration branch (since milestone 2, `JALON_2.md`). Never commit to it directly, never push to it. Every feature branch is created from `develop` and merged into `develop`.
 - Every change goes through a pull request from a `feat/<name>` branch (or `fix/<name>`, `docs/<name>`, `chore/<name>`) created from `develop` and targeting `develop`, never `main` directly.
+- The durable rules of [`RULES.md`](RULES.md) (Butler review of each pull request) apply.
 - Never merge a pull request, never deploy, never force-push or rewrite published history. Mad merges.
 
 ## Commits
@@ -36,14 +37,18 @@ The version is `[package] version` in `Cargo.toml` (SemVer). Never edit it by ha
 
 ## Secrets
 
-Never commit a secret: no API key, no token, no `.env` file. The ElevenLabs and LLM keys are typed by the user in the app and stay in the browser (`localStorage`). `.env` files are git-ignored. Do not paste a real key in a test, a log or a pull request.
+Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys live in `local/config.local.json`, which is git-ignored, as are the models in `local/models/`; only `local/config.example.json` (placeholders, no key) and `local/README.md` are committed. Without a key in the config, the ElevenLabs key typed in the page stays in the browser (`localStorage`). `just check` runs `just secrets`, which fails if a local file is tracked or a tracked file looks like it holds a key. `.env` files are git-ignored. Never publish `dist/`: it holds a copy of `local/`. Do not paste a real key in a test, a log or a pull request.
 
 ## Platform constraints
 
 - A browser needs a user gesture to start audio: create or resume the `AudioContext` inside the click handler of the Start button.
 - A browser cannot set headers on a WebSocket: Scribe is opened with a single-use token (`sutkn_…`, valid 15 minutes, consumed on first use) in the `token` query parameter, never with the API key.
 - The microphone needs a secure context: `localhost` or HTTPS.
-- The only JavaScript file allowed is `pcm-worklet.js` (the audio worklet, which cannot be written in Rust). Everything else is Rust.
+- The only JavaScript file allowed is `pcm-worklet.js` (the audio worklet, which cannot be written in Rust). It only mixes to mono and posts float blocks; resampling, VAD and Smart Turn are Rust. Everything else is Rust.
+- Pocket TTS (`pocket-tts serve`, port 8000) only allows the CORS origins `localhost:3000` and kyutai.org: the page reaches it through the Trunk proxy `/pocket-tts/` (`Trunk.toml`). A production bundle needs the same proxy in front of it.
+- The Z.ai Coding Plan API sends no CORS header either: an engine with `"base_url": "/zai-coding"` works only behind the Trunk dev proxy (`Trunk.toml`), which forwards the browser's `Authorization` header to `api.z.ai` and listens on `127.0.0.1` only. A production bundle needs the same proxy in front of it (a static server answers `index.html`); never publish `dist/` or expose the proxy.
+- The turn-taking models are not committed: `just models` downloads them with pinned URLs and SHA-256. tract mis-computes the int8 Smart Turn graph once optimized, so the fp32 graph is used; `just test-models` checks both models against onnxruntime reference values.
+- Model inference runs on the browser's main thread.
 
 ## GitHub access
 
@@ -57,7 +62,7 @@ Never commit a secret: no API key, no token, no `.env` file. The ElevenLabs and 
 - Butler (Mad's other agent) reviews BB8's pull requests. He has the same GitHub rights as BB8: the MadMartigane account through the `gh` CLI. His comments therefore appear under MadMartigane.
 - BB8 follows each open pull request continuously through GitHub notifications for new comments and new pushes on the branch. No polling loop.
 - Butler posts his review findings as comments on the pull request itself, never in another channel, and never merges.
-- BB8 is very critical of Butler's findings. The default stance is skepticism: a finding is not applied just because Butler stated it. Before any change, BB8 verifies each finding independently against the code and the validated brief (`BRIEF.md`, `JALON_1.md`).
+- BB8 is very critical of Butler's findings. The default stance is skepticism: a finding is not applied just because Butler stated it. Before any change, BB8 verifies each finding independently against the code and the validated brief (`BRIEF.md`, the current `JALON_*.md`).
 - BB8 challenges every finding before applying it:
   - if the finding is confirmed, BB8 fixes it with a conventional commit on the same branch;
   - if it is not, BB8 contests it in a reply comment on the pull request, with the reason.
@@ -65,6 +70,6 @@ Never commit a secret: no API key, no token, no `.env` file. The ElevenLabs and 
 
 ## Verification
 
-Run `just check` before every commit. It runs formatting, the lints for the host and the browser target, the tests, then a debug Trunk build. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone and a real ElevenLabs key cannot be run by an agent: say so in the pull request and describe what Mad should see.
+Run `just check` before every commit. It runs formatting, the lints for the host and the browser target, the tests, then a debug Trunk build. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone, a real ElevenLabs key, a configured LLM engine or a running Pocket TTS server cannot be run by an agent: say so in the pull request and describe what Mad should see.
 Never use `git commit --no-verify` without the user's approval.
 The pre-commit hook in `.githooks/pre-commit` runs `just audit` (cargo-deny). It needs network access. Enable it with `git config core.hooksPath .githooks`.
