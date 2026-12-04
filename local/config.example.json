@@ -1,6 +1,8 @@
 {
   "elevenlabs": {
-    "api_key": null
+    "api_key": null,
+    "voice_id": null,
+    "model_id": "eleven_flash_v2_5"
   },
   "llm": {
     "timeout_secs": 30,
@@ -28,6 +30,7 @@
     ]
   },
   "tts": {
+    "provider": "pocket",
     "base_url": "/pocket-tts",
     "voices": [
       { "id": "estelle", "label": "Estelle", "language": "fr" },

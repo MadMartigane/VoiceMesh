@@ -13,6 +13,15 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 - Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md`, `JALON_1.md`, `JALON_2.md` and `RULES.md` stay in French.
 - Talk with the user in the user's language.
 
+## Target architecture (design principle)
+
+Stated by Mad on 2026-12-04. The long-term goal is for the whole application to live in the browser. The only exceptions are outbound calls to external APIs: the LLM, text to speech and speech to text. The target architecture has no local server process: no local TTS server, no local STT server, no local LLM. Today ElevenLabs is the TTS provider for testing, behind a swappable connector interface; that choice is temporary. Pocket TTS and the Trunk dev proxies are development conveniences, not part of the target. New work must move towards this target, never away from it.
+
+Decisions recorded by Mad on 2026-12-04, alongside this principle:
+
+- **Proxy hosting is out of scope for now.** Where a thin proxy is needed (for example to keep an API key out of the browser), it runs locally in development only. How a proxy would be hosted in production is explicitly out of scope and will be decided later.
+- **The browser-to-proxy protocol follows the ElevenLabs API shape.** Any protocol between the browser and a proxy reuses the ElevenLabs API's message and streaming conventions instead of inventing a custom protocol.
+
 ## Working principle
 
 - Mad and BB8 defined the functional brief together; Mad validated it. After that validation BB8 works autonomously: it implements, tests and opens pull requests without waiting for validation between steps. Mad reviews at the pull request stage only.
@@ -24,6 +33,7 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 - `main`: stable. Never commit to it directly, never push to it. Only a pull request from `develop` to `main` is allowed to ship to production.
 - `develop`: the integration branch (since milestone 2, `JALON_2.md`). Never commit to it directly, never push to it. Every feature branch is created from `develop` and merged into `develop`.
 - Every change goes through a pull request from a `feat/<name>` branch (or `fix/<name>`, `docs/<name>`, `chore/<name>`) created from `develop` and targeting `develop`, never `main` directly.
+- Default starting point (set by Mad on 2026-12-04): when Mad asks for a feature without naming a base branch or giving a contrary order, BB8 starts from an up-to-date `develop` and creates a new feature branch from it before doing any work.
 - The durable rules of [`RULES.md`](RULES.md) (Butler review of each pull request) apply.
 - Never merge a pull request, never deploy, never force-push or rewrite published history. Mad merges.
 
@@ -37,10 +47,11 @@ The version is `[package] version` in `Cargo.toml` (SemVer). Never edit it by ha
 
 ## Secrets
 
-Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys live in `local/config.local.json`, which is git-ignored, as are the models in `local/models/`; only `local/config.example.json` (placeholders, no key) and `local/README.md` are committed. Without a key in the config, the ElevenLabs key typed in the page stays in the browser (`localStorage`). `just check` runs `just secrets`, which fails if a local file is tracked or a tracked file looks like it holds a key. `.env` files are git-ignored. Never publish `dist/`: it holds a copy of `local/`. Do not paste a real key in a test, a log or a pull request.
+Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys live in `local/config.local.json`, which is git-ignored, as are the models in `local/models/`; only `local/config.example.json` (placeholders, no key) and `local/README.md` are committed. The dev proxy (`proxy/`) serves and saves that file; its `GET /v1/voicemesh/config` returns the keys in clear, which is accepted because the proxy is local, dev-only and listens on `127.0.0.1` only. Without a key in the config, the ElevenLabs key typed in the page stays in the browser (`localStorage`). `just check` runs `just secrets`, which fails if a local file is tracked or a tracked file looks like it holds a key. `.env` files are git-ignored. Never publish `dist/`: it holds a copy of `local/`. Do not paste a real key in a test, a log or a pull request.
 
 ## Platform constraints
 
+- The dev proxy (`proxy/`, crate `voicemesh-proxy`, axum) is a workspace member that never targets WebAssembly. `just proxy` runs it alone, `just dev` starts it with Pocket TTS and Trunk. It listens on `127.0.0.1:8787`, which Trunk forwards `/api/` to, and serves `GET` and `PUT /v1/voicemesh/config`: the configuration is loaded at start-up, a `PUT` is validated with the page's own parser (`src/config.rs`, shared by `#[path]`) then written atomically and applied at once, and a hand edit of the file needs a restart. Its API follows the ElevenLabs conventions (`/v1/`, JSON, `{"detail": …}` errors); never invent a custom protocol. Development only, no production hosting (Mad, 2026-12-04).
 - A browser needs a user gesture to start audio: create or resume the `AudioContext` inside the click handler of the Start button.
 - A browser cannot set headers on a WebSocket: Scribe is opened with a single-use token (`sutkn_…`, valid 15 minutes, consumed on first use) in the `token` query parameter, never with the API key.
 - The microphone needs a secure context: `localhost` or HTTPS.
@@ -70,6 +81,6 @@ Never commit a secret: no API key, no token, no `.env` file. Endpoints and keys 
 
 ## Verification
 
-Run `just check` before every commit. It runs formatting, the lints for the host and the browser target, the tests, then a debug Trunk build. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone, a real ElevenLabs key, a configured LLM engine or a running Pocket TTS server cannot be run by an agent: say so in the pull request and describe what Mad should see.
+Run `just check` before every commit. It runs formatting, the lints for the host (the page and the proxy) and the browser target (the page), the tests of the whole workspace, then a debug Trunk build. `just build` runs the production Trunk build. Before a change is finished, run the test or the scenario that covers it. Browser behaviour that needs a microphone, a real ElevenLabs key, a configured LLM engine or a running Pocket TTS server cannot be run by an agent: say so in the pull request and describe what Mad should see.
 Never use `git commit --no-verify` without the user's approval.
 The pre-commit hook in `.githooks/pre-commit` runs `just audit` (cargo-deny). It needs network access. Enable it with `git config core.hooksPath .githooks`.

@@ -2,6 +2,7 @@
 //! to an OpenAI-compatible LLM, and the reply read aloud by a TTS engine.
 
 mod config;
+mod config_fetch;
 mod conversation;
 mod http;
 mod llm;
