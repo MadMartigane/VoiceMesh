@@ -1,14 +1,20 @@
-//! Reads the LLM reply aloud with Kyutai Pocket TTS (`pocket-tts serve`, on
-//! Mad's machine).
+//! Reads the LLM reply aloud with the selected TTS connector: Kyutai Pocket TTS
+//! (`pocket-tts serve`, on Mad's machine) or ElevenLabs.
 //!
-//! Contract, checked in the `kyutai-labs/pocket-tts` repository on 2026-12-03
-//! (`pocket_tts/main.py`): `POST /tts` takes a multipart form with `text` and
-//! an optional `voice_url` (a catalogue voice name such as `estelle`, or a URL),
-//! and streams a WAV file (mono, signed 16-bit, the model's sample rate, with a
-//! placeholder length because the stream is not seekable). The server has no
-//! endpoint that lists its voices. Its CORS policy only allows
+//! Pocket TTS contract, checked in the `kyutai-labs/pocket-tts` repository on
+//! 2026-12-03 (`pocket_tts/main.py`): `POST /tts` takes a multipart form with
+//! `text` and an optional `voice_url` (a catalogue voice name such as `estelle`,
+//! or a URL), and streams a WAV file (mono, signed 16-bit, the model's sample
+//! rate, with a placeholder length because the stream is not seekable). The
+//! server has no endpoint that lists its voices. Its CORS policy only allows
 //! `http://localhost:3000` and kyutai.org, so the page reaches it through the
 //! Trunk proxy `/pocket-tts` (see `Trunk.toml`).
+//!
+//! ElevenLabs contract: `POST
+//! https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_24000`
+//! with the `xi-api-key` header and the JSON body `{"text", "model_id"}`,
+//! answered with headerless mono signed 16-bit little-endian PCM at 24 kHz, one
+//! request per sentence like Pocket.
 //!
 //! The reply is cut into sentences as it streams from the LLM; each sentence is
 //! synthesised in turn and its audio is scheduled as soon as it arrives.
@@ -20,6 +26,8 @@ use std::rc::Rc;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{AudioBufferSourceNode, AudioContext, AudioScheduledSourceNode, FormData};
 
+use crate::config::{DEFAULT_ELEVENLABS_MODEL, TtsProvider};
+use crate::elevenlabs;
 use crate::http::{self, Abort, Body};
 
 /// Shortest piece cut at a sentence end; shorter ones wait for the next sentence.
@@ -104,6 +112,71 @@ pub fn clean_for_speech(text: &str) -> String {
     stripped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Converts the whole frames (`2 * channels` bytes) at the start of `buffer` to
+/// mono floats, drains them and leaves the incomplete remainder.
+fn decode_pcm16(buffer: &mut Vec<u8>, channels: usize) -> Vec<f32> {
+    let frame = 2 * channels;
+    let usable = buffer.len() / frame * frame;
+    let samples = buffer[..usable]
+        .chunks_exact(frame)
+        .map(|frame| {
+            // Mono mix of the frame.
+            let sum: f32 = frame
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+                .sum();
+            #[allow(clippy::cast_precision_loss)]
+            {
+                sum / channels as f32
+            }
+        })
+        .collect();
+    buffer.drain(..usable);
+    samples
+}
+
+/// Decodes a headerless mono 16-bit little-endian PCM stream (ElevenLabs `pcm_*`
+/// formats), chunk by chunk; an odd byte waits for the next chunk.
+pub struct PcmStream {
+    sample_rate: u32,
+    buffer: Vec<u8>,
+}
+
+impl PcmStream {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            buffer: Vec::new(),
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Feeds bytes; returns the samples (-1.0 to 1.0) decoded so far.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<f32> {
+        self.buffer.extend_from_slice(bytes);
+        decode_pcm16(&mut self.buffer, 1)
+    }
+}
+
+/// What a sentence is synthesised with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TtsSettings {
+    pub provider: TtsProvider,
+    /// Pocket TTS base URL.
+    pub base_url: String,
+    /// The ElevenLabs key, empty when none.
+    pub api_key: String,
+    /// The TTS model id (ElevenLabs).
+    pub model: Option<String>,
+    /// The voice id (a Pocket catalogue name or an ElevenLabs `voice_id`).
+    pub voice: Option<String>,
+}
+
 /// Format of the PCM in a WAV stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WavFormat {
@@ -146,26 +219,7 @@ impl WavStream {
             }
         }
         let channels = usize::from(self.format.map_or(1, |f| f.channels.max(1)));
-        let frame = 2 * channels;
-        let usable = self.buffer.len() / frame * frame;
-        let samples = self.buffer[..usable]
-            .chunks_exact(frame)
-            .map(|frame| {
-                // Mono mix of the frame.
-                let sum: f32 = frame
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
-                    .sum();
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    sum / channels as f32
-                }
-            })
-            .collect();
-        self.buffer.drain(..usable);
-        Ok(samples)
+        Ok(decode_pcm16(&mut self.buffer, channels))
     }
 
     fn parse_header(&mut self) -> Result<(), WavError> {
@@ -305,9 +359,9 @@ pub struct Speaker {
     busy: Cell<bool>,
     generation: Cell<u32>,
     abort: RefCell<Option<Abort>>,
-    /// Base URL of Pocket TTS and voice of the next sentence, read at each sentence.
-    base_url: RefCell<String>,
-    voice: RefCell<Option<String>>,
+    /// What the next sentence is synthesised with; the sentence being played
+    /// keeps its settings.
+    settings: RefCell<TtsSettings>,
     /// Reports a synthesis error (shown on the page).
     on_error: RefCell<Option<ErrorHandler>>,
 }
@@ -320,8 +374,7 @@ impl Speaker {
             busy: Cell::new(false),
             generation: Cell::new(0),
             abort: RefCell::new(None),
-            base_url: RefCell::new(String::new()),
-            voice: RefCell::new(None),
+            settings: RefCell::new(TtsSettings::default()),
             on_error: RefCell::new(None),
         })
     }
@@ -330,13 +383,10 @@ impl Speaker {
         &self.player
     }
 
-    pub fn set_engine(&self, base_url: &str) {
-        *self.base_url.borrow_mut() = base_url.trim_end_matches('/').to_owned();
-    }
-
-    /// The voice of the next sentence; the sentence being played keeps its voice.
-    pub fn set_voice(&self, voice: Option<String>) {
-        *self.voice.borrow_mut() = voice;
+    /// Sets the connector, key, model and voice of the next sentences.
+    pub fn configure(&self, mut settings: TtsSettings) {
+        settings.base_url = settings.base_url.trim_end_matches('/').to_owned();
+        *self.settings.borrow_mut() = settings;
     }
 
     pub fn set_on_error(&self, on_error: impl Fn(String) + 'static) {
@@ -397,32 +447,61 @@ impl Speaker {
     }
 
     async fn synthesise(&self, sentence: &str, generation: u32) -> Result<(), String> {
-        let form = FormData::new().map_err(|_| "formulaire impossible".to_owned())?;
-        form.append_with_str("text", sentence)
-            .map_err(|_| "formulaire impossible".to_owned())?;
-        if let Some(voice) = self.voice.borrow().as_deref() {
-            form.append_with_str("voice_url", voice)
-                .map_err(|_| "formulaire impossible".to_owned())?;
-        }
+        let settings = self.settings.borrow().clone();
+        let (url, headers, body, mut decoder) = match settings.provider {
+            TtsProvider::Pocket => {
+                let form = FormData::new().map_err(|_| "formulaire impossible".to_owned())?;
+                form.append_with_str("text", sentence)
+                    .map_err(|_| "formulaire impossible".to_owned())?;
+                if let Some(voice) = settings.voice.as_deref() {
+                    form.append_with_str("voice_url", voice)
+                        .map_err(|_| "formulaire impossible".to_owned())?;
+                }
+                (
+                    format!("{}/tts", settings.base_url),
+                    Vec::new(),
+                    Body::Form(form),
+                    Decoder::Wav(WavStream::default()),
+                )
+            }
+            TtsProvider::ElevenLabs => {
+                let api_key = settings.api_key.trim();
+                if api_key.is_empty() {
+                    return Err("TTS ElevenLabs : aucune clé (providers.elevenlabs.api_key ou champ « Clé ElevenLabs »)".to_owned());
+                }
+                let voice = settings
+                    .voice
+                    .as_deref()
+                    .ok_or_else(|| "TTS ElevenLabs : aucune voix choisie".to_owned())?;
+                let model = settings
+                    .model
+                    .as_deref()
+                    .unwrap_or(DEFAULT_ELEVENLABS_MODEL);
+                (
+                    elevenlabs::tts_stream_url(voice),
+                    vec![(elevenlabs::API_KEY_HEADER, api_key)],
+                    Body::Json(elevenlabs::tts_body(sentence, model)),
+                    Decoder::Pcm(PcmStream::new(elevenlabs::TTS_SAMPLE_RATE)),
+                )
+            }
+        };
         let abort = Abort::new().ok_or_else(|| "annulation indisponible".to_owned())?;
         let signal = abort.signal();
         *self.abort.borrow_mut() = Some(abort);
-        let url = format!("{}/tts", self.base_url.borrow());
-        let mut wav = WavStream::default();
         let mut pending: Vec<f32> = Vec::new();
         let mut failure = None;
-        let result = http::post_stream(&url, &[], Body::Form(form), &signal, |bytes| {
+        let result = http::post_stream(&url, &headers, body, &signal, |bytes| {
             if self.generation.get() != generation {
                 return false;
             }
-            match wav.feed(bytes) {
+            match decoder.feed(bytes) {
                 Ok(samples) => {
                     pending.extend(samples);
-                    if let Some(format) = wav.format() {
-                        let threshold = f64::from(format.sample_rate) * SCHEDULE_SECONDS;
+                    if let Some(sample_rate) = decoder.sample_rate() {
+                        let threshold = f64::from(sample_rate) * SCHEDULE_SECONDS;
                         #[allow(clippy::cast_precision_loss)]
                         if pending.len() as f64 >= threshold {
-                            self.player.schedule(&pending, format.sample_rate);
+                            self.player.schedule(&pending, sample_rate);
                             pending.clear();
                         }
                     }
@@ -444,13 +523,35 @@ impl Speaker {
         }
         match result {
             Ok(()) => {
-                if let Some(format) = wav.format() {
-                    self.player.schedule(&pending, format.sample_rate);
+                if let Some(sample_rate) = decoder.sample_rate() {
+                    self.player.schedule(&pending, sample_rate);
                 }
                 Ok(())
             }
             Err(http::FetchError::Aborted) => Ok(()),
             Err(error) => Err(format!("TTS ({url}) : {error}")),
+        }
+    }
+}
+
+/// The decoder of the audio a connector streams back.
+enum Decoder {
+    Wav(WavStream),
+    Pcm(PcmStream),
+}
+
+impl Decoder {
+    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<f32>, WavError> {
+        match self {
+            Self::Wav(wav) => wav.feed(bytes),
+            Self::Pcm(pcm) => Ok(pcm.feed(bytes)),
+        }
+    }
+
+    fn sample_rate(&self) -> Option<u32> {
+        match self {
+            Self::Wav(wav) => wav.format().map(|format| format.sample_rate),
+            Self::Pcm(pcm) => Some(pcm.sample_rate()),
         }
     }
 }
@@ -585,5 +686,27 @@ mod tests {
             clean_for_speech("**Gras** et `code`\n# Titre"),
             "Gras et code Titre"
         );
+    }
+
+    #[test]
+    fn decodes_raw_pcm_split_anywhere() {
+        let samples = [0_i16, 16_384, -16_384, i16::MAX, i16::MIN];
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let expected = [0.0, 0.5, -0.5, 32767.0 / 32768.0, -1.0];
+        for size in [1, 2, 3, 5, 7] {
+            let mut stream = PcmStream::new(24_000);
+            let decoded: Vec<f32> = bytes
+                .chunks(size)
+                .flat_map(|chunk| stream.feed(chunk))
+                .collect();
+            assert_eq!(decoded, expected, "pieces of {size} bytes");
+        }
+        let mut stream = PcmStream::new(24_000);
+        assert_eq!(stream.sample_rate(), 24_000);
+        assert!(stream.feed(&bytes[..1]).is_empty());
+        assert_eq!(stream.feed(&bytes[1..2]), [0.0]);
     }
 }

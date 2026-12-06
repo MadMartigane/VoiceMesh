@@ -1,24 +1,25 @@
-//! The page: configuration status, menus (LLM engine, Scribe model, TTS
-//! voice), API key, Start/Stop, connection status, level meter, the live
-//! subtitle, the conversation, and the silence-to-text chrono.
+//! The page: configuration status, menus (LLM engine, STT provider and model,
+//! TTS provider, model, voice language and voice), API key, Start/Stop,
+//! connection status, level meter, the live subtitle, the conversation, and
+//! the silence-to-text chrono.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::config::Config;
+use crate::config::{Auth, Catalog, Config, Model, SttProvider, TtsProvider, Voice};
 use crate::config_fetch::{self, ConfigSource};
 use crate::conversation::{Conversation, ConversationSignals, TurnRequest, Who};
+use crate::elevenlabs::{self, ApiError};
 use crate::llm;
 use crate::mic::{self, Mic};
-use crate::scribe::{CommitStrategy, ScribeEvent, ScribeSession};
-use crate::settings;
+use crate::settings::{self, SttChoice, TtsChoice};
+use crate::stt::{CommitStrategy, SttEvent, SttSession};
 use crate::timer::{self, Timeout};
-use crate::token::{self, TokenError};
-use crate::tts::{Player, Speaker};
+use crate::tts::{Player, Speaker, TtsSettings};
 use crate::turn::{EndReason, FRAME_SAMPLES, TurnAction, TurnDetector, TurnModels, TurnParams};
 
 /// Level (RMS, 0.0 to 1.0) above which a 100 ms chunk counts as speech for the chrono.
@@ -76,8 +77,9 @@ type SharedModels = Rc<RefCell<Option<Rc<RefCell<TurnModels>>>>>;
 enum Status {
     Idle,
     OpeningMic,
-    GettingToken,
-    Connecting,
+    Connecting {
+        provider: &'static str,
+    },
     WaitingSession,
     Connected {
         session_id: String,
@@ -98,8 +100,7 @@ impl Status {
         match self {
             Self::Idle => "Inactif".to_owned(),
             Self::OpeningMic => "Ouverture du micro…".to_owned(),
-            Self::GettingToken => "Demande du jeton à ElevenLabs…".to_owned(),
-            Self::Connecting => "Connexion à Scribe…".to_owned(),
+            Self::Connecting { provider } => format!("Connexion à {provider}…"),
             Self::WaitingSession => "Connexion ouverte, attente de la session…".to_owned(),
             Self::Connected { session_id } => format!("Connecté (session {session_id})"),
             Self::Stopping => "Arrêt : validation du dernier segment…".to_owned(),
@@ -116,6 +117,22 @@ struct Notice {
     text: String,
 }
 
+/// The API lists of a connector, loaded on demand and kept for the page session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Listing {
+    Loading,
+    Ready(Catalog),
+    Failed(String),
+}
+
+/// The catalog of `provider`, once its lists are loaded.
+fn ready(catalogs: &HashMap<TtsProvider, Listing>, provider: TtsProvider) -> Option<&Catalog> {
+    match catalogs.get(&provider) {
+        Some(Listing::Ready(catalog)) => Some(catalog),
+        _ => None,
+    }
+}
+
 /// The reactive state of the page.
 #[derive(Clone, Copy)]
 struct UiState {
@@ -127,10 +144,11 @@ struct UiState {
     config_baseline: RwSignal<String>,
     config_notice: RwSignal<Option<Notice>>,
     config_saving: RwSignal<bool>,
-    scribe_model: RwSignal<Option<String>>,
+    stt: RwSignal<SttChoice>,
     llm_engine: RwSignal<Option<String>>,
-    voice_language: RwSignal<String>,
-    voice: RwSignal<Option<String>>,
+    tts: RwSignal<TtsChoice>,
+    /// The API lists of the TTS connectors that discover them.
+    catalogs: RwSignal<HashMap<TtsProvider, Listing>>,
     turn_mode: RwSignal<TurnMode>,
     models_status: RwSignal<ModelsStatus>,
     /// The end-of-turn mode of the running session, and the last Smart Turn result.
@@ -154,10 +172,10 @@ impl UiState {
             config_baseline: RwSignal::new(String::new()),
             config_notice: RwSignal::new(None),
             config_saving: RwSignal::new(false),
-            scribe_model: RwSignal::new(None),
+            stt: RwSignal::new(SttChoice::default()),
             llm_engine: RwSignal::new(None),
-            voice_language: RwSignal::new(settings::PREFERRED_LANGUAGE.to_owned()),
-            voice: RwSignal::new(None),
+            tts: RwSignal::new(TtsChoice::default()),
+            catalogs: RwSignal::new(HashMap::new()),
             turn_mode: RwSignal::new(TurnMode::from_id(
                 &settings::load(settings::TURN_MODE_KEY).unwrap_or_default(),
             )),
@@ -176,37 +194,78 @@ impl UiState {
 
     /// Applies a freshly loaded configuration and restores the saved choices.
     fn apply_config(&self, config: Config, source: ConfigSource) {
-        let models = config.scribe_models.iter().map(|model| model.id.as_str());
-        self.scribe_model.set(settings::resolve(
-            settings::load(settings::SCRIBE_MODEL_KEY).as_deref(),
-            models,
-            Some(settings::FALLBACK_SCRIBE_MODEL),
-        ));
         let engines = config.llm_engines.iter().map(|engine| engine.id.as_str());
         self.llm_engine.set(settings::resolve(
             settings::load(settings::LLM_ENGINE_KEY).as_deref(),
             engines,
             None,
         ));
-        let language = settings::resolve_language(
-            settings::load(settings::TTS_LANGUAGE_KEY).as_deref(),
-            &config.voices,
-        );
-        self.voice.set(resolve_voice(
-            &config,
-            &language,
-            settings::load(settings::TTS_VOICE_KEY).as_deref(),
-        ));
-        self.voice_language.set(language);
         self.config.set(config);
         self.config_source.set(source);
+        self.resolve_stt();
+        self.resolve_tts();
     }
 
-    /// The ElevenLabs key to use: the configuration's, else the one typed in the page.
+    /// Resolves the STT provider and model from the saved choices.
+    fn resolve_stt(&self) {
+        let choice = self
+            .config
+            .with_untracked(|config| settings::resolve_stt(config, settings::load));
+        self.stt.set(choice);
+    }
+
+    /// Resolves the TTS provider, model, language and voice from the saved
+    /// choices, and starts the discovery of the provider's lists when needed.
+    fn resolve_tts(&self) {
+        let provider = self.config.with_untracked(|config| {
+            settings::resolve_tts_provider(
+                config,
+                settings::load(settings::TTS_PROVIDER_KEY).as_deref(),
+            )
+        });
+        let choice = self.config.with_untracked(|config| {
+            self.catalogs.with_untracked(|catalogs| {
+                settings::resolve_tts(config, provider, ready(catalogs, provider), settings::load)
+            })
+        });
+        self.tts.set(choice);
+        let discovered = self
+            .catalogs
+            .with_untracked(|catalogs| catalogs.contains_key(&provider));
+        if provider.discovers_lists() && !discovered {
+            spawn_local(load_catalog(*self, provider, false));
+        }
+    }
+
+    /// What the speaker synthesises with now; reads the signals it depends on.
+    fn tts_settings(&self) -> TtsSettings {
+        let choice = self.tts.get();
+        let provider = choice.provider;
+        let (base_url, default_model) = self.config.with(|config| {
+            (
+                config.tts_base_url.clone(),
+                provider.default_model(config).map(str::to_owned),
+            )
+        });
+        let api_key = match provider.auth() {
+            Auth::None => String::new(),
+            Auth::ApiKeyHeader | Auth::SingleUseToken => self.effective_api_key(),
+        };
+        TtsSettings {
+            provider,
+            base_url,
+            api_key,
+            model: choice.model.or(default_model),
+            voice: choice.voice,
+        }
+    }
+
+    /// The ElevenLabs key to use: the configuration's, else the one typed in the page;
+    /// reads the signals it depends on.
     fn effective_api_key(&self) -> String {
         self.config
-            .with_untracked(|config| config.elevenlabs_api_key.clone())
-            .unwrap_or_else(|| self.api_key.get_untracked())
+            .with(|config| config.elevenlabs_api_key.clone())
+            .unwrap_or_else(|| self.api_key.get())
     }
 
     /// What the next LLM turn needs: the selected engine and the configured prompt.
@@ -235,11 +294,30 @@ impl UiState {
     }
 }
 
-/// The voice to select in `language`: the saved one if still listed, else the
-/// first voice of that language.
-fn resolve_voice(config: &Config, language: &str, saved: Option<&str>) -> Option<String> {
-    let voices = settings::filter_voices(&config.voices, language);
-    settings::resolve(saved, voices.iter().map(|voice| voice.id.as_str()), None)
+/// The voices of the selected TTS provider, from the code or its catalog.
+fn tts_voices(state: UiState) -> Vec<Voice> {
+    let provider = state.tts.with(|tts| tts.provider);
+    state.config.with(|config| {
+        state
+            .catalogs
+            .with(|catalogs| provider.voices(config, ready(catalogs, provider)))
+    })
+}
+
+/// The models of the selected TTS provider.
+fn tts_models(state: UiState) -> Vec<Model> {
+    let provider = state.tts.with(|tts| tts.provider);
+    state
+        .catalogs
+        .with(|catalogs| provider.models(ready(catalogs, provider)))
+}
+
+/// Reads the discovery state of the selected TTS provider without copying it.
+fn with_tts_listing<R>(state: UiState, read: impl FnOnce(Option<&Listing>) -> R) -> R {
+    let provider = state.tts.with(|tts| tts.provider);
+    state
+        .catalogs
+        .with(|catalogs| read(catalogs.get(&provider)))
 }
 
 /// Everything a running session owns. Browser handles live here, outside the
@@ -249,7 +327,7 @@ struct Session {
     active: Cell<bool>,
     ready: Cell<bool>,
     mic: RefCell<Option<Mic>>,
-    scribe: RefCell<Option<ScribeSession>>,
+    stt: RefCell<Option<SttSession>>,
     backlog: RefCell<VecDeque<Vec<u8>>>,
     /// 16 kHz samples not yet sent, less than one chunk.
     pending: RefCell<Vec<f32>>,
@@ -279,7 +357,7 @@ impl Session {
             active: Cell::new(true),
             ready: Cell::new(false),
             mic: RefCell::new(None),
-            scribe: RefCell::new(None),
+            stt: RefCell::new(None),
             backlog: RefCell::new(VecDeque::new()),
             pending: RefCell::new(Vec::new()),
             last_voice_ms: Cell::new(None),
@@ -293,9 +371,9 @@ impl Session {
     /// Sends a chunk now, or keeps it until `session_started`.
     fn push_audio(&self, chunk: Vec<u8>) {
         if self.ready.get()
-            && let Some(scribe) = self.scribe.borrow().as_ref()
+            && let Some(stt) = self.stt.borrow().as_ref()
         {
-            scribe.send_audio(&chunk);
+            stt.send_audio(&chunk);
             return;
         }
         let mut backlog = self.backlog.borrow_mut();
@@ -308,9 +386,9 @@ impl Session {
     /// Marks the session ready and sends the chunks captured meanwhile.
     fn mark_ready(&self) {
         self.ready.set(true);
-        if let Some(scribe) = self.scribe.borrow().as_ref() {
+        if let Some(stt) = self.stt.borrow().as_ref() {
             for chunk in self.backlog.borrow_mut().drain(..) {
-                scribe.send_audio(&chunk);
+                stt.send_audio(&chunk);
             }
         }
     }
@@ -329,10 +407,10 @@ impl Session {
         let pending: Vec<f32> = self.pending.borrow_mut().drain(..).collect();
         self.ready.get()
             && self
-                .scribe
+                .stt
                 .borrow()
                 .as_ref()
-                .is_some_and(|scribe| scribe.finish_segment(&mic::to_pcm16(&pending)))
+                .is_some_and(|stt| stt.finish_segment(&mic::to_pcm16(&pending)))
     }
 
     /// Releases the microphone and the socket. Safe to call twice.
@@ -343,8 +421,8 @@ impl Session {
             timeout.cancel();
         }
         self.stop_mic();
-        if let Some(scribe) = self.scribe.borrow_mut().take() {
-            scribe.close();
+        if let Some(stt) = self.stt.borrow_mut().take() {
+            stt.close();
         }
         self.backlog.borrow_mut().clear();
         self.pending.borrow_mut().clear();
@@ -497,18 +575,18 @@ fn check_turn(state: UiState, session: &Rc<Session>) {
     }
 }
 
-/// Handles one event from Scribe.
-fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
+/// Handles one event from the speech-to-text connector.
+fn on_stt_event(state: UiState, session: &Rc<Session>, event: SttEvent) {
     if !session.active.get() {
         return;
     }
     match event {
-        ScribeEvent::Opened => state.status.set(Status::WaitingSession),
-        ScribeEvent::Started { session_id } => {
+        SttEvent::Opened => state.status.set(Status::WaitingSession),
+        SttEvent::Started { session_id } => {
             state.status.set(Status::Connected { session_id });
             session.mark_ready();
         }
-        ScribeEvent::Partial { text } => {
+        SttEvent::Partial { text } => {
             let speaking = !text.trim().is_empty();
             session.uncommitted.set(speaking);
             // Barge-in with Scribe's VAD: the user speaks again during a reply.
@@ -517,7 +595,7 @@ fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
             }
             state.partial.set(text);
         }
-        ScribeEvent::Committed { text } => {
+        SttEvent::Committed { text } => {
             session.uncommitted.set(false);
             session.voiced.set(false);
             state.partial.set(String::new());
@@ -533,20 +611,20 @@ fn on_scribe_event(state: UiState, session: &Rc<Session>, event: ScribeEvent) {
                 session.shutdown_later();
             }
         }
-        ScribeEvent::ServerError { kind, message } => {
+        SttEvent::ServerError { kind, message } => {
             state
                 .status
                 .set(Status::Failed(format!("{kind} : {message}")));
             session.shutdown_later();
         }
-        ScribeEvent::SocketError => {
+        SttEvent::SocketError => {
             state
                 .status
                 .set(Status::Failed("erreur de connexion WebSocket".to_owned()));
             // Release the microphone even if the browser never sends a `close` afterwards.
             session.shutdown_later();
         }
-        ScribeEvent::Closed { code, reason } => {
+        SttEvent::Closed { code, reason } => {
             if state.status.get_untracked() == Status::Stopping {
                 state.status.set(Status::Idle);
             } else if !matches!(state.status.get_untracked(), Status::Failed(_)) {
@@ -570,7 +648,7 @@ fn elapsed_ms(from: f64, to: f64) -> u32 {
     }
 }
 
-/// Opens the microphone, gets a token, connects to Scribe and streams the audio.
+/// Opens the microphone, connects the speech-to-text connector and streams the audio.
 async fn start_session(state: UiState, session: Rc<Session>) {
     state.reset_run();
     state.status.set(Status::OpeningMic);
@@ -593,33 +671,39 @@ async fn start_session(state: UiState, session: Rc<Session>) {
         Err(error) => return fail(state, &session, format!("micro, {error}")),
     }
 
-    state.status.set(Status::GettingToken);
-    let fetched = token::fetch_single_use_token(&state.effective_api_key()).await;
-    if !session.active.get() {
-        return;
-    }
-    let token = match fetched {
-        Ok(token) => token,
-        Err(error) => return fail(state, &session, error.to_string()),
-    };
-
-    state.status.set(Status::Connecting);
+    let choice = state.stt.get_untracked();
+    state.status.set(Status::Connecting {
+        provider: choice.provider.label(),
+    });
     let strategy = if session.local_turn.borrow().is_some() {
         CommitStrategy::Manual
     } else {
         CommitStrategy::Vad
     };
-    let model_id = state
-        .scribe_model
-        .get_untracked()
-        .unwrap_or_else(|| settings::FALLBACK_SCRIBE_MODEL.to_owned());
+    let model_id = choice
+        .model
+        .unwrap_or_else(|| choice.provider.default_model().to_owned());
     let weak = Rc::downgrade(&session);
-    match ScribeSession::connect(&token, &model_id, strategy, move |event| {
-        if let Some(session) = weak.upgrade() {
-            on_scribe_event(state, &session, event);
+    let opened = SttSession::open(
+        choice.provider,
+        &untrack(|| state.effective_api_key()),
+        &model_id,
+        strategy,
+        move |event| {
+            if let Some(session) = weak.upgrade() {
+                on_stt_event(state, &session, event);
+            }
+        },
+    )
+    .await;
+    if !session.active.get() {
+        if let Ok(stt) = opened {
+            stt.close();
         }
-    }) {
-        Ok(scribe) => *session.scribe.borrow_mut() = Some(scribe),
+        return;
+    }
+    match opened {
+        Ok(stt) => *session.stt.borrow_mut() = Some(stt),
         Err(error) => fail(state, &session, error),
     }
 }
@@ -667,20 +751,24 @@ async fn test_key(state: UiState) {
     state.testing.set(true);
     state.notice.set(None);
     settings::save_api_key(&state.api_key.get_untracked());
-    let notice = match token::fetch_single_use_token(&state.effective_api_key()).await {
-        Ok(token) => Notice {
-            ok: true,
-            text: format!("Clé valide. Jeton reçu : {}", token::truncate_token(&token)),
-        },
-        Err(error @ TokenError::MissingKey) => Notice {
-            ok: false,
-            text: error.to_string(),
-        },
-        Err(error) => Notice {
-            ok: false,
-            text: format!("Échec : {error}"),
-        },
-    };
+    let notice =
+        match elevenlabs::fetch_single_use_token(&untrack(|| state.effective_api_key())).await {
+            Ok(token) => Notice {
+                ok: true,
+                text: format!(
+                    "Clé valide. Jeton reçu : {}",
+                    elevenlabs::truncate_token(&token)
+                ),
+            },
+            Err(error @ ApiError::MissingKey) => Notice {
+                ok: false,
+                text: error.to_string(),
+            },
+            Err(error) => Notice {
+                ok: false,
+                text: format!("Échec : {error}"),
+            },
+        };
     state.notice.set(Some(notice));
     state.testing.set(false);
 }
@@ -755,12 +843,7 @@ fn ensure_speaker(state: UiState, conversation: &Rc<Conversation>) {
         return;
     };
     let speaker = Speaker::new(player);
-    speaker.set_engine(
-        &state
-            .config
-            .with_untracked(|config| config.tts_base_url.clone()),
-    );
-    speaker.set_voice(state.voice.get_untracked());
+    speaker.configure(untrack(|| state.tts_settings()));
     let lines = state.conversation.lines;
     speaker.set_on_error(move |message| {
         lines.update(|lines| {
@@ -772,6 +855,70 @@ fn ensure_speaker(state: UiState, conversation: &Rc<Conversation>) {
         });
     });
     conversation.set_speaker(speaker);
+}
+
+/// Loads the API lists of `provider` once per page, again with `refresh`, then
+/// re-resolves the TTS menus.
+async fn load_catalog(state: UiState, provider: TtsProvider, refresh: bool) {
+    let skip = state
+        .catalogs
+        .with_untracked(|catalogs| match catalogs.get(&provider) {
+            Some(Listing::Loading) => true,
+            Some(_) => !refresh,
+            None => false,
+        });
+    if skip {
+        return;
+    }
+    let key = untrack(|| state.effective_api_key());
+    let request = match provider {
+        TtsProvider::Pocket => return,
+        TtsProvider::ElevenLabs => elevenlabs::fetch_catalog(&key, settings::PREFERRED_LANGUAGE),
+    };
+    state
+        .catalogs
+        .update(|catalogs| _ = catalogs.insert(provider, Listing::Loading));
+    let listing = match request.await {
+        Ok(catalog) => Listing::Ready(catalog),
+        Err(error) => Listing::Failed(error.to_string()),
+    };
+    state
+        .catalogs
+        .update(|catalogs| _ = catalogs.insert(provider, listing));
+    state.resolve_tts();
+}
+
+/// The text of a menu without entries.
+fn empty_list_text(
+    provider: TtsProvider,
+    listing: Option<&Listing>,
+    fixed_text: &'static str,
+    ready_text: &'static str,
+) -> &'static str {
+    if !provider.discovers_lists() {
+        return fixed_text;
+    }
+    match listing {
+        None | Some(Listing::Loading) => "Chargement…",
+        Some(Listing::Failed(_)) => "Liste indisponible",
+        Some(Listing::Ready(_)) => ready_text,
+    }
+}
+
+/// How a connector authenticates, as a hint under its menu.
+fn auth_hint(auth: Auth) -> &'static str {
+    match auth {
+        Auth::None => "Sans clé : serveur local de développement.",
+        Auth::ApiKeyHeader => "Clé API envoyée par le navigateur à chaque requête.",
+        Auth::SingleUseToken => {
+            "Jeton à usage unique demandé avec la clé API à chaque « Démarrer »."
+        }
+    }
+}
+
+/// The name of a list entry: its label, else its id.
+fn display_name(id: &str, label: &str) -> String {
+    if label.is_empty() { id } else { label }.to_owned()
 }
 
 /// An `<option>` list from `(value, label)` pairs, with `selected` marked.
@@ -791,22 +938,26 @@ pub fn App() -> impl IntoView {
     let state = UiState::new();
     let current: Rc<RefCell<Option<Rc<Session>>>> = Rc::default();
     let conversation = Conversation::new(state.conversation);
+    {
+        // The single place that keeps the speaker in step with the config,
+        // the TTS choice and the key.
+        let conversation = Rc::clone(&conversation);
+        Effect::new(move || {
+            let settings = state.tts_settings();
+            if let Some(speaker) = conversation.speaker() {
+                speaker.configure(settings);
+            }
+        });
+    }
     let models: SharedModels = Rc::default();
     {
-        let conversation = Rc::clone(&conversation);
         let models = Rc::clone(&models);
         spawn_local(async move {
             let loaded = config_fetch::load().await;
             let text = loaded.text.clone().unwrap_or_default();
             state.config_text.set(text.clone());
             state.config_baseline.set(text);
-            if let Some(speaker) = conversation.speaker() {
-                speaker.set_engine(&loaded.config.tts_base_url);
-            }
             state.apply_config(loaded.config, loaded.source);
-            if let Some(speaker) = conversation.speaker() {
-                speaker.set_voice(state.voice.get_untracked());
-            }
             if state.turn_mode.get_untracked() == TurnMode::Local {
                 load_models(state, models).await;
             }
@@ -814,12 +965,10 @@ pub fn App() -> impl IntoView {
     }
 
     let on_config_save = {
-        let conversation = Rc::clone(&conversation);
         move |_| {
             if state.config_saving.get_untracked() {
                 return;
             }
-            let conversation = Rc::clone(&conversation);
             spawn_local(async move {
                 state.config_saving.set(true);
                 state.config_notice.set(None);
@@ -829,16 +978,10 @@ pub fn App() -> impl IntoView {
                         let text = loaded.text.clone().unwrap_or_default();
                         state.config_text.set(text.clone());
                         state.config_baseline.set(text);
-                        if let Some(speaker) = conversation.speaker() {
-                            speaker.set_engine(&loaded.config.tts_base_url);
-                        }
                         state.apply_config(loaded.config, loaded.source);
-                        if let Some(speaker) = conversation.speaker() {
-                            speaker.set_voice(state.voice.get_untracked());
-                        }
                         Notice {
                             ok: true,
-                            text: "Configuration enregistrée par le proxy et appliquée (Scribe : au prochain Démarrer).".to_owned(),
+                            text: "Configuration enregistrée par le proxy et appliquée (STT : au prochain Démarrer).".to_owned(),
                         }
                     }
                     Err(error) => Notice {
@@ -852,7 +995,6 @@ pub fn App() -> impl IntoView {
         }
     };
     let on_config_reload = {
-        let conversation = Rc::clone(&conversation);
         move |_| {
             if state.config_text.get_untracked() != state.config_baseline.get_untracked() {
                 let confirmed = web_sys::window()
@@ -868,7 +1010,6 @@ pub fn App() -> impl IntoView {
                     return;
                 }
             }
-            let conversation = Rc::clone(&conversation);
             spawn_local(async move {
                 state.config_notice.set(None);
                 let loaded = config_fetch::load().await;
@@ -887,13 +1028,7 @@ pub fn App() -> impl IntoView {
                 let text = loaded.text.clone().unwrap_or_default();
                 state.config_text.set(text.clone());
                 state.config_baseline.set(text);
-                if let Some(speaker) = conversation.speaker() {
-                    speaker.set_engine(&loaded.config.tts_base_url);
-                }
                 state.apply_config(loaded.config, loaded.source);
-                if let Some(speaker) = conversation.speaker() {
-                    speaker.set_voice(state.voice.get_untracked());
-                }
             });
         }
     };
@@ -964,41 +1099,57 @@ pub fn App() -> impl IntoView {
             _ => {}
         }
     };
-    let on_scribe_model = move |event| {
-        let id = event_target_value(&event);
-        settings::save(settings::SCRIBE_MODEL_KEY, &id);
-        state.scribe_model.set(Some(id));
+    let on_stt_provider = move |event| {
+        settings::save(settings::STT_PROVIDER_KEY, &event_target_value(&event));
+        state.resolve_stt();
+    };
+    let on_stt_model = move |event| {
+        let provider = state.stt.get_untracked().provider;
+        settings::save(
+            &settings::stt_model_key(provider),
+            &event_target_value(&event),
+        );
+        state.resolve_stt();
+    };
+    let on_tts_provider = move |event| {
+        settings::save(settings::TTS_PROVIDER_KEY, &event_target_value(&event));
+        state.resolve_tts();
+    };
+    let on_tts_model = move |event| {
+        let provider = state.tts.get_untracked().provider;
+        settings::save(
+            &settings::tts_model_key(provider),
+            &event_target_value(&event),
+        );
+        state.resolve_tts();
+    };
+    let on_refresh_lists = move |_| {
+        spawn_local(load_catalog(
+            state,
+            state.tts.get_untracked().provider,
+            true,
+        ));
     };
     let on_llm_engine = move |event| {
         let id = event_target_value(&event);
         settings::save(settings::LLM_ENGINE_KEY, &id);
         state.llm_engine.set(Some(id));
     };
-    let language_conversation = Rc::clone(&conversation);
     let on_voice_language = move |event| {
-        let language = event_target_value(&event);
-        settings::save(settings::TTS_LANGUAGE_KEY, &language);
-        let voice = state.config.with_untracked(|config| {
-            resolve_voice(config, &language, state.voice.get_untracked().as_deref())
-        });
-        if let Some(speaker) = language_conversation.speaker() {
-            speaker.set_voice(voice.clone());
-        }
-        if let Some(id) = voice.as_deref() {
-            settings::save(settings::TTS_VOICE_KEY, id);
-        }
-        state.voice.set(voice);
-        state.voice_language.set(language);
+        let provider = state.tts.get_untracked().provider;
+        settings::save(
+            &settings::tts_language_key(provider),
+            &event_target_value(&event),
+        );
+        state.resolve_tts();
     };
-    let voice_conversation = Rc::clone(&conversation);
     let on_voice = move |event| {
-        let id = event_target_value(&event);
-        settings::save(settings::TTS_VOICE_KEY, &id);
-        // The sentence being read keeps its voice; the next one takes the new voice.
-        if let Some(speaker) = voice_conversation.speaker() {
-            speaker.set_voice(Some(id.clone()));
-        }
-        state.voice.set(Some(id));
+        let provider = state.tts.get_untracked().provider;
+        settings::save(
+            &settings::tts_voice_key(provider),
+            &event_target_value(&event),
+        );
+        state.resolve_tts();
     };
     let mode_models = Rc::clone(&models);
     let on_turn_mode = move |event| {
@@ -1093,38 +1244,120 @@ pub fn App() -> impl IntoView {
                     </select>
                 </label>
                 <label class="select">
-                    "Modèle Scribe"
+                    "Provider STT"
+                    <select on:change=on_stt_provider>
+                        {move || {
+                            let items = SttProvider::ALL
+                                .iter()
+                                .map(|provider| (provider.id().to_owned(), provider.label().to_owned()))
+                                .collect();
+                            options(items, Some(state.stt.with(|stt| stt.provider.id().to_owned())))
+                        }}
+                    </select>
+                </label>
+                <p class="hint">{move || auth_hint(state.stt.with(|stt| stt.provider.auth()))}</p>
+                <label class="select">
+                    "Modèle STT"
                     <select
-                        on:change=on_scribe_model
-                        disabled=move || state.config.with(|config| config.scribe_models.is_empty())
+                        on:change=on_stt_model
+                        disabled=move || {
+                            let provider = state.stt.with(|stt| stt.provider);
+                            state.config.with(|config| provider.models(config).is_empty())
+                        }
                     >
                         {move || {
+                            let provider = state.stt.with(|stt| stt.provider);
                             let items = state.config.with(|config| {
-                                config
-                                    .scribe_models
+                                provider
+                                    .models(config)
                                     .iter()
-                                    .map(|model| {
-                                        let label = if model.label.is_empty() { model.id.clone() } else { model.label.clone() };
-                                        (model.id.clone(), label)
-                                    })
+                                    .map(|model| (model.id.clone(), display_name(&model.id, &model.label)))
                                     .collect::<Vec<_>>()
                             });
-                            options(items, state.scribe_model.get())
+                            options(items, state.stt.with(|stt| stt.model.clone()))
                         }}
                     </select>
                 </label>
                 <label class="select">
-                    "Voix par langue d'origine"
+                    "Provider TTS"
+                    <select on:change=on_tts_provider>
+                        {move || {
+                            let items = TtsProvider::ALL
+                                .iter()
+                                .map(|provider| (provider.id().to_owned(), provider.label().to_owned()))
+                                .collect();
+                            options(items, Some(state.tts.with(|tts| tts.provider.id().to_owned())))
+                        }}
+                    </select>
+                </label>
+                <p class="hint">{move || auth_hint(state.tts.with(|tts| tts.provider.auth()))}</p>
+                <label class="select">
+                    "Modèle TTS"
+                    <select on:change=on_tts_model disabled=move || tts_models(state).is_empty()>
+                        {move || {
+                            let items: Vec<(String, String)> = tts_models(state)
+                                .into_iter()
+                                .map(|model| {
+                                    let name = display_name(&model.id, &model.label);
+                                    (model.id, name)
+                                })
+                                .collect();
+                            if items.is_empty() {
+                                let provider = state.tts.with(|tts| tts.provider);
+                                let text = with_tts_listing(state, |listing| {
+                                    empty_list_text(provider, listing, "Pas de choix de modèle", "Aucun modèle")
+                                });
+                                view! { <option>{text}</option> }.into_any()
+                            } else {
+                                options(items, state.tts.with(|tts| tts.model.clone())).into_any()
+                            }
+                        }}
+                    </select>
+                </label>
+                <div class="row" class:hidden=move || !state.tts.with(|tts| tts.provider.discovers_lists())>
+                    <button
+                        type="button"
+                        disabled=move || with_tts_listing(state, |listing| matches!(listing, Some(Listing::Loading)))
+                        on:click=on_refresh_lists
+                    >
+                        "Actualiser"
+                    </button>
+                    <p
+                        role="status"
+                        class="notice"
+                        class:error=move || with_tts_listing(state, |listing| matches!(listing, Some(Listing::Failed(_))))
+                    >
+                        {move || {
+                            let label = state.tts.with(|tts| tts.provider.label());
+                            with_tts_listing(state, |listing| match listing {
+                                Some(Listing::Loading) => format!("Chargement des modèles et des voix {label}…"),
+                                Some(Listing::Ready(catalog)) => format!(
+                                    "{label} : {} modèles et {} voix chargés.",
+                                    catalog.models.len(),
+                                    catalog.voices.len()
+                                ),
+                                Some(Listing::Failed(error)) => format!("Listes {label} indisponibles : {error}"),
+                                None => String::new(),
+                            })
+                        }}
+                    </p>
+                </div>
+                <label class="select">
+                    {move || {
+                        if state.tts.with(|tts| tts.provider) == TtsProvider::Pocket {
+                            "Voix par langue d'origine"
+                        } else {
+                            "Voix par langue"
+                        }
+                    }}
                     <select on:change=on_voice_language>
                         {move || {
-                            let mut items: Vec<(String, String)> = state.config.with(|config| {
-                                settings::voice_languages(&config.voices)
-                                    .into_iter()
-                                    .map(|code| (code.clone(), settings::language_label(&code)))
-                                    .collect()
-                            });
+                            let mut items: Vec<(String, String)> = settings::voice_languages(&tts_voices(state))
+                                .into_iter()
+                                .map(|code| (code.clone(), settings::language_label(&code)))
+                                .collect();
                             items.push((settings::ALL_LANGUAGES.to_owned(), settings::language_label(settings::ALL_LANGUAGES)));
-                            options(items, Some(state.voice_language.get()))
+                            options(items, Some(state.tts.with(|tts| tts.language.clone())))
                         }}
                     </select>
                 </label>
@@ -1132,23 +1365,30 @@ pub fn App() -> impl IntoView {
                     "Voix TTS"
                     <select
                         on:change=on_voice
-                        disabled=move || state.voice.get().is_none()
+                        disabled=move || state.tts.with(|tts| tts.voice.is_none())
                     >
                         {move || {
-                            let language = state.voice_language.get();
-                            let items: Vec<(String, String)> = state.config.with(|config| {
-                                settings::filter_voices(&config.voices, &language)
-                                    .into_iter()
-                                    .map(|voice| {
-                                        let name = if voice.label.is_empty() { voice.id.clone() } else { voice.label.clone() };
-                                        (voice.id, format!("{name} ({})", voice.language))
-                                    })
-                                    .collect()
-                            });
+                            let language = state.tts.with(|tts| tts.language.clone());
+                            let items: Vec<(String, String)> = settings::filter_voices(&tts_voices(state), &language)
+                                .into_iter()
+                                .map(|voice| {
+                                    let name = display_name(&voice.id, &voice.label);
+                                    let text = if voice.language.is_empty() {
+                                        name
+                                    } else {
+                                        format!("{name} ({})", voice.language)
+                                    };
+                                    (voice.id, text)
+                                })
+                                .collect();
                             if items.is_empty() {
-                                view! { <option>"Aucune voix"</option> }.into_any()
+                                let provider = state.tts.with(|tts| tts.provider);
+                                let text = with_tts_listing(state, |listing| {
+                                    empty_list_text(provider, listing, "Aucune voix", "Aucune voix")
+                                });
+                                view! { <option>{text}</option> }.into_any()
                             } else {
-                                options(items, state.voice.get()).into_any()
+                                options(items, state.tts.with(|tts| tts.voice.clone())).into_any()
                             }
                         }}
                     </select>
@@ -1174,7 +1414,7 @@ pub fn App() -> impl IntoView {
                     }}
                 </p>
                 <p class="hint">
-                    "Le moteur LLM et la voix changent tout de suite (la phrase en cours garde sa voix). Un changement de modèle Scribe ou de fin de tour s'applique à la session suivante. Le filtre trie les voix par langue d'origine du locuteur : la langue parlée reste celle du modèle lancé par « pocket-tts serve --language »."
+                    "Le moteur LLM et les choix TTS (provider, modèle, voix) s'appliquent à la phrase suivante ; un changement de provider ou de modèle STT, ou de fin de tour, au prochain « Démarrer ». Avec Pocket TTS, le filtre trie les voix par langue d'origine du locuteur et la langue parlée reste celle de « pocket-tts serve --language » ; avec ElevenLabs, il garde les voix vérifiées dans la langue choisie."
                 </p>
             </section>
 

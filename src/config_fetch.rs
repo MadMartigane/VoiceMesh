@@ -86,10 +86,15 @@ pub fn present_error(message: &str) -> String {
     if message == "the content type must be application/json" {
         return "le type de contenu doit être application/json".to_owned();
     }
-    const FIELDS: [(&str, &str); 3] = [
+    const FIELDS: [(&str, &str); 5] = [
         ("llm.engines", "llm.engines"),
         ("scribe.models", "scribe.models"),
         ("tts.voices", "tts.voices"),
+        (
+            "providers.elevenlabs.stt_models",
+            "providers.elevenlabs.stt_models",
+        ),
+        ("providers.pocket.voices", "providers.pocket.voices"),
     ];
     for (english, french) in FIELDS {
         if message == format!("{english} has an entry with a blank id") {
@@ -218,6 +223,10 @@ mod tests {
         assert_eq!(
             present_error("llm.engines has a duplicate id: a"),
             "llm.engines a un id en double : a"
+        );
+        assert_eq!(
+            present_error("providers.pocket.voices has a duplicate id: x"),
+            "providers.pocket.voices a un id en double : x"
         );
         assert_eq!(
             present_error("the configuration must be a JSON object"),

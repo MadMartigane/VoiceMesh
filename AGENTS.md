@@ -4,7 +4,7 @@ Instructions for AI coding agents working on this repository.
 
 ## Project
 
-`VoiceMesh` is a proof of concept (POC) of a fluid voice conversation with an LLM, running entirely in the browser. The browser app is a complete conversation loop: microphone capture, ElevenLabs Scribe (speech to text) over a WebSocket, a local end-of-turn detection (Silero VAD plus Pipecat Smart Turn v3, in WebAssembly), an LLM through an OpenAI-compatible API, and the reply read aloud by Pocket TTS running on Mad's machine. The LLM triggers no real action: it is a conversational partner, not an agent. The functional source of truth is [`BRIEF.md`](BRIEF.md) (in French); the current step is [`JALON_2.md`](JALON_2.md).
+`VoiceMesh` is a proof of concept (POC) of a fluid voice conversation with an LLM, running entirely in the browser. The browser app is a complete conversation loop: microphone capture, ElevenLabs Scribe (speech to text) over a WebSocket, a local end-of-turn detection (Silero VAD plus Pipecat Smart Turn v3, in WebAssembly), an LLM through an OpenAI-compatible API, and the reply read aloud by the text-to-speech provider chosen in the page (ElevenLabs, or Pocket TTS running on Mad's machine), each provider behind a connector interface. The LLM triggers no real action: it is a conversational partner, not an agent. The functional source of truth is [`BRIEF.md`](BRIEF.md) (in French); the current step is [`JALON_2.md`](JALON_2.md).
 
 The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in client-side rendering, built with Trunk. One crate for milestone 1; split into a core crate only if it grows.
 

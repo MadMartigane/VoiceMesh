@@ -1,8 +1,24 @@
 {
-  "elevenlabs": {
-    "api_key": null,
-    "voice_id": null,
-    "model_id": "eleven_flash_v2_5"
+  "providers": {
+    "elevenlabs": {
+      "api_key": null,
+      "voice_id": null,
+      "model_id": "eleven_flash_v2_5",
+      "stt_models": [
+        { "id": "scribe_v3_live", "label": "Scribe v3 Live" },
+        { "id": "scribe_v2_realtime", "label": "Scribe v2 Realtime" }
+      ]
+    },
+    "pocket": {
+      "base_url": "/pocket-tts",
+      "voices": [
+        { "id": "estelle", "label": "Estelle", "language": "fr" },
+        { "id": "alba", "label": "Alba", "language": "en" },
+        { "id": "marius", "label": "Marius", "language": "en" },
+        { "id": "lola", "label": "Lola", "language": "es" },
+        { "id": "giovanni", "label": "Giovanni", "language": "it" }
+      ]
+    }
   },
   "llm": {
     "timeout_secs": 30,
@@ -23,22 +39,8 @@
       }
     ]
   },
-  "scribe": {
-    "models": [
-      { "id": "scribe_v3_live", "label": "Scribe v3 Live" },
-      { "id": "scribe_v2_realtime", "label": "Scribe v2 Realtime" }
-    ]
-  },
   "tts": {
-    "provider": "pocket",
-    "base_url": "/pocket-tts",
-    "voices": [
-      { "id": "estelle", "label": "Estelle", "language": "fr" },
-      { "id": "alba", "label": "Alba", "language": "en" },
-      { "id": "marius", "label": "Marius", "language": "en" },
-      { "id": "lola", "label": "Lola", "language": "es" },
-      { "id": "giovanni", "label": "Giovanni", "language": "it" }
-    ]
+    "provider": "pocket"
   },
   "turn": {
     "vad_model": "local/models/silero_vad_16k_op15.onnx",
