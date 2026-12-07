@@ -10,7 +10,7 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 
 ## Language
 
-- Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md`, `JALON_1.md`, `JALON_2.md` and `RULES.md` stay in French.
+- Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md`, `JALON_1.md`, `JALON_2.md`, `RULES.md` and `VISION.md` stay in French.
 - Talk with the user in the user's language.
 
 ## Target architecture (design principle)
