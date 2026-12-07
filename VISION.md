@@ -15,21 +15,15 @@ Découpler le module vocal du harnais de l'agent. VoiceMesh deviendrait un modul
 ### Front-end
 
 - Il gère la capture et la lecture audio, indépendamment du protocole utilisé plus loin.
+- Smart Turn y décide quand le tour de parole est fini (silence et prosodie, sans comprendre le contenu).
 - Il ne communique qu'avec le back-end : il n'échange pas directement avec le harnais.
 
 ### Back-end
 
 - C'est le seul interlocuteur du front-end.
+- C'est un passe-plat : il ne prend aucune décision et transmet chaque tour au harnais.
 - Il interagit avec le harnais (le « gros moteur ») via le protocole ACP (Agent Client Protocol). Voir la spécification : [https://agentclientprotocol.com/protocol/overview](https://agentclientprotocol.com/protocol/overview).
-- Le détail de ce dialogue (session, permissions, forme d'une mission) n'est pas encore tranché.
-
-## Routeur de décision
-
-Un modèle léger et rapide tient la conversation et décide *quand* transmettre une mission au harnais. Le harnais n'est pas sollicité à chaque tour : seulement lorsqu'un vrai travail d'agent est nécessaire.
-
-Cette idée rejoint, sans la trancher, la couche hybride déjà esquissée dans [`BRIEF.md`](BRIEF.md) (mise de côté pour le POC) : une couche conversationnelle qui ne délègue au modèle plus lourd que les morceaux qui demandent un vrai travail.
-
-Où tourne ce modèle léger, quel modèle est retenu, et ce qu'est concrètement une « mission » restent des questions ouvertes.
+- Le détail de ce dialogue (session, permissions, forme d'un tour transmis) n'est pas encore tranché.
 
 ## Latence audio
 
@@ -44,9 +38,9 @@ Cette vision ajoute un back-end découplé et un lien avec un harnais via ACP. C
 ## Questions ouvertes
 
 - Comment le back-end coexiste-t-il avec le POC actuel, entièrement dans le navigateur (où il tourne, s'il remplace ou complète l'application navigateur, ce qui reste dans le navigateur) ?
-- Où s'exécutent le back-end et le modèle routeur ? Quel modèle, quelles contraintes de ressources ?
+- Où s'exécute le back-end ? Quelles contraintes de ressources ?
 - Quels budgets de latence audio, et quelle méthode de mesure pour les tests ?
-- Quelle version et quel usage d'ACP entre le back-end et le harnais (session, permissions, forme d'une mission) ?
-- Qu'est-ce qu'une « mission » remise au harnais, et qui la formule ?
+- Quelle version et quel usage d'ACP entre le back-end et le harnais (session, permissions, forme d'un tour transmis) ?
+- Sous quelle forme le back-end transmet-il chaque tour au harnais ?
 - Comment le front-end et le back-end communiquent-ils (protocole, transport) ? Le front-end ne parle qu'au back-end, mais le canal n'est pas choisi.
 - Comment cette architecture succède-t-elle au POC actuel (connecteurs, boucle navigateur) sans tout casser d'un coup ?
