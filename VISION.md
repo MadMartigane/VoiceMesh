@@ -4,7 +4,7 @@
 
 Statut : brouillon, pour discussion.
 Source : appel vocal du 7 décembre 2026 (heure de Paris).
-Ce document ne remplace ni le brief fonctionnel du POC ([`BRIEF.md`](BRIEF.md)), ni le principe d'architecture actuelle ([`AGENTS.md`](AGENTS.md), section « Target architecture »).
+Ce document est la source de vérité de la vision long terme. Le brief fonctionnel du POC reste [`BRIEF.md`](BRIEF.md).
 
 ## Intention
 
@@ -39,13 +39,11 @@ La latence audio doit être validée par des tests. Les budgets de latence (seui
 
 Aujourd'hui, VoiceMesh est un POC entièrement dans le navigateur (Rust compilé en WebAssembly, Leptos, Trunk). La boucle de conversation (micro, STT, détection de fin de tour, LLM, TTS) vit dans la page. Les fournisseurs de STT, TTS et LLM passent par des connecteurs interchangeables. Le LLM du POC ne déclenche aucune action : c'est un interlocuteur, pas un agent. Le jalon 2 et le choix de fournisseur, de modèle et de voix sont sur `develop`.
 
-Le principe « Target architecture » d'[`AGENTS.md`](AGENTS.md) (posé par Mad le 4 décembre 2026) vise une application qui vit toute entière dans le navigateur, sans processus serveur local. Les seules exceptions sont les appels sortants vers des API externes (LLM, TTS, STT). Le proxy de développement n'en fait pas partie.
-
-La présente vision introduit un composant back-end, et un lien avec un harnais via ACP. Cela s'écarte du principe « tout dans le navigateur, pas de serveur local ». **Ce n'est pas une décision : c'est une question ouverte.** Il faudra dire comment ce back-end s'articule avec le principe actuel (où il tourne, s'il remplace ou complète l'application navigateur, ce qui reste dans le navigateur).
+Cette vision ajoute un back-end découplé et un lien avec un harnais via ACP. Comment ce back-end coexiste avec le POC actuel, qui vit tout entier dans le navigateur, reste une question ouverte : où il tourne, s'il remplace ou complète l'application navigateur, ce qui reste dans le navigateur.
 
 ## Questions ouvertes
 
-- Comment le back-end s'articule-t-il avec le principe « Target architecture » (application entièrement dans le navigateur, pas de serveur local) ?
+- Comment le back-end coexiste-t-il avec le POC actuel, entièrement dans le navigateur (où il tourne, s'il remplace ou complète l'application navigateur, ce qui reste dans le navigateur) ?
 - Où s'exécutent le back-end et le modèle routeur ? Quel modèle, quelles contraintes de ressources ?
 - Quels budgets de latence audio, et quelle méthode de mesure pour les tests ?
 - Quelle version et quel usage d'ACP entre le back-end et le harnais (session, permissions, forme d'une mission) ?

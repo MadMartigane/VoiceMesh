@@ -5,11 +5,15 @@ Pas encore de repo GitHub : ce brief vit dans les notes de BB8 en attendant la c
 Source : appel vocal du 3 déc. 2026 (8 h 35 – 9 h 00, heure de Paris) et recherches associées.
 
 ## Intention
+
+Cette section décrit l'intention du POC. La vision long terme est dans [`VISION.md`](VISION.md).
 - Retrouver avec Butler (et d'autres agents) une interaction vocale aussi fluide qu'un appel.
 - Cap : l'expérience utilisateur optimale ; on recule seulement là où le coût ou le matériel bloque.
 - Une chaîne naïve ASR → LLM → TTS à chaque tour est jugée trop lente.
 
 ## Architecture visée (hybride, mise de côté pour le POC : tout part directement au LLM, voir Décisions actées)
+
+Cette section décrit l'architecture visée du POC. La vision long terme est dans [`VISION.md`](VISION.md).
 - Une couche audio conversationnelle garde la conversation vivante.
 - Elle ne délègue au LLM texte que les « morceaux choisis » qui demandent un vrai travail (recherche, analyse…), en tâche de fond.
 - Retour texte minimal à l'écran : retenu, car quasi gratuit (transcription affichée, réponses lues).
