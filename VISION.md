@@ -12,19 +12,19 @@ Découpler le module vocal du harnais de l'agent. VoiceMesh deviendrait un modul
 
 ## Les deux composants
 
-Chaîne retenue : navigateur → back-end (API VoiceMesh) → harnais (ACP).
+Chaîne retenue : navigateur → back-end (API VoiceMesh) → services extérieurs (dont Scribe pour la transcription et ElevenLabs pour la voix) et harnais (ACP). Seul le back-end parle à l'extérieur, sans aucune exception.
 
 ### Front-end
 
 - Il tourne dans le navigateur et gère la capture et la lecture audio.
 - Smart Turn y décide quand le tour de parole est fini (silence et prosodie, sans comprendre le contenu).
-- La transcription (STT) et la voix (TTS) restent dans le front-end, comme aujourd'hui.
+- La transcription (STT) et la voix (TTS) ne sont plus appelées depuis le navigateur : le front-end envoie l'audio capté au back-end et joue l'audio qu'il en reçoit.
 - Il ne communique qu'avec le back-end, par l'API VoiceMesh. Il ne parle pas ACP et n'échange jamais directement avec le harnais.
 
 ### Back-end
 
 - C'est l'app Rust elle-même. Elle tourne en local, sur la machine du harnais, sert la page du front-end et expose l'API VoiceMesh.
-- C'est le seul interlocuteur du front-end, et le seul composant qui parle à l'extérieur, harnais compris.
+- C'est le seul interlocuteur du front-end, et le seul composant qui parle à l'extérieur, sans exception : services de transcription (Scribe) et de voix (ElevenLabs), harnais compris. Raison donnée par Mad : éviter les problèmes de CORS (ElevenLabs les accepte aujourd'hui, une future API pourrait ne pas le faire).
 - C'est un passe-plat : il ne prend aucune décision et transmet chaque tour au harnais.
 - Il parle au harnais (le « gros moteur ») via ACP (Agent Client Protocol), avec la crate Rust officielle [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol). Voir la [spécification](https://agentclientprotocol.com/protocol/overview). Le transport standard d'ACP est stdio : le back-end lance le harnais comme sous-processus, d'où la même machine.
 - Le détail de ce dialogue (session, permissions, forme d'un tour transmis) n'est pas encore tranché.
@@ -37,7 +37,7 @@ La latence audio doit être validée par des tests. Les budgets de latence (seui
 
 Aujourd'hui, VoiceMesh est un POC entièrement dans le navigateur (Rust compilé en WebAssembly, Leptos, Trunk). La boucle de conversation (micro, STT, détection de fin de tour, LLM, TTS) vit dans la page. Les fournisseurs de STT, TTS et LLM passent par des connecteurs interchangeables. Le LLM du POC ne déclenche aucune action : c'est un interlocuteur, pas un agent. Le jalon 2 et le choix de fournisseur, de modèle et de voix sont sur `develop`.
 
-Cette vision ajoute le back-end : l'app Rust locale qui sert la page, expose l'API VoiceMesh et relaie chaque tour au harnais via ACP, à la place de l'appel direct du navigateur au LLM.
+Cette vision ajoute le back-end : l'app Rust locale qui sert la page, expose l'API VoiceMesh, relaie chaque tour au harnais via ACP à la place de l'appel direct du navigateur au LLM, et porte aussi les appels à Scribe et à ElevenLabs que le navigateur fait aujourd'hui directement.
 
 ## Questions ouvertes
 
