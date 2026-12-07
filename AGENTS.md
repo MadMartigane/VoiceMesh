@@ -17,7 +17,7 @@ The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in cli
 
 The source of truth for the long-term vision is [`VISION.md`](VISION.md) (in French; a first draft, to be iterated on). New work must move towards that vision, never away from it.
 
-The long-term direction is a voice module decoupled from the agent harness, with a front-end and a back-end. The front-end handles audio capture and playback and talks only to the back-end. The back-end is the front-end's only counterpart and talks to the harness through the Agent Client Protocol (ACP). Where the back-end runs, and what stays in the browser of the current POC, remain open questions; see [`VISION.md`](VISION.md).
+The long-term direction is a voice module decoupled from the agent harness, with a front-end and a back-end. The front-end handles audio capture and playback and talks only to the back-end. The back-end is the Rust app itself, running locally on the harness machine: it serves the front-end page, exposes the VoiceMesh API, and is the only component that talks to the outside world, with no exception (speech to text, text to speech, and the harness through the Agent Client Protocol, ACP). See [`VISION.md`](VISION.md).
 
 Today ElevenLabs is the TTS provider for testing, behind a swappable connector interface; that choice is temporary. Pocket TTS and the Trunk dev proxies are development conveniences, not part of the target.
 
