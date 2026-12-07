@@ -31,6 +31,7 @@ Decisions recorded by Mad on 2026-12-04, for the current development setup:
 - Mad and BB8 defined the functional brief together; Mad validated it. After that validation BB8 works autonomously: it implements, tests and opens pull requests without waiting for validation between steps. Mad reviews at the pull request stage only.
 - When BB8 hits a blocking undecided point, it launches a subagent with the full context and asks it to decide. The decision and its reason are logged in `DECISIONS.md`.
 - This is a POC: there is no real risk, and mistakes are allowed and expected. Say so in the pull request when something is uncertain, and move on.
+- Do not reinvent the wheel (standing rule stated by Mad on 2026-12-07). Before building any component, always check first (1) whether an existing standard or framework already fits the need, and (2) whether existing Rust libraries (crates) already cover it. Build something custom only when neither does, and record in `DECISIONS.md` what was checked and why it did not fit.
 
 ## Branches
 
