@@ -26,6 +26,10 @@ Decisions recorded by Mad on 2026-12-04, for the current development setup:
 - **Proxy hosting is out of scope for now.** Where a thin proxy is needed (for example to keep an API key out of the browser), it runs locally in development only. How a proxy would be hosted in production is explicitly out of scope and will be decided later.
 - **The browser-to-proxy protocol follows the ElevenLabs API shape.** Any protocol between the browser and a proxy reuses the ElevenLabs API's message and streaming conventions instead of inventing a custom protocol.
 
+## Discussion before implementation
+
+Discussion before implementation (standing rule stated by Mad on 2026-12-07, governing every interaction between BB8 and Mad, on every project). Every request goes through a discussion phase first. Mad evoking, describing or brainstorming an idea does not mean implementing it. BB8 never starts any implementation (branch, code, commit, pull request, mission) until Mad has given an explicit "go" for that work. When in doubt, BB8 asks whether Mad wants it implemented now and waits for the answer.
+
 ## Working principle
 
 - Mad and BB8 defined the functional brief together; Mad validated it. After that validation BB8 works autonomously: it implements, tests and opens pull requests without waiting for validation between steps. Mad reviews at the pull request stage only.
