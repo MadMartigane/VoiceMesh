@@ -37,7 +37,7 @@ La latence audio doit être validée par des tests. Les budgets de latence (seui
 
 Aujourd'hui, VoiceMesh est un POC entièrement dans le navigateur (Rust compilé en WebAssembly, Leptos, Trunk). La boucle de conversation (micro, STT, détection de fin de tour, LLM, TTS) vit dans la page. Les fournisseurs de STT, TTS et LLM passent par des connecteurs interchangeables. Le LLM du POC ne déclenche aucune action : c'est un interlocuteur, pas un agent. Le jalon 2 et le choix de fournisseur, de modèle et de voix sont sur `develop`.
 
-Cette vision ajoute le back-end : l'app Rust locale qui sert la page, expose l'API VoiceMesh et relaie chaque tour au harnais via ACP, à la place de l'appel direct du navigateur au LLM. Le proxy de développement axum actuel (`proxy/`) en est le point de départ naturel.
+Cette vision ajoute le back-end : l'app Rust locale qui sert la page, expose l'API VoiceMesh et relaie chaque tour au harnais via ACP, à la place de l'appel direct du navigateur au LLM.
 
 ## Questions ouvertes
 
