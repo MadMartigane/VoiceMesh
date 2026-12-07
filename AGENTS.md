@@ -28,7 +28,7 @@ Decisions recorded by Mad on 2026-12-04, for the current development setup:
 
 ## Discussion before implementation
 
-Discussion before implementation (standing rule stated by Mad on 2026-12-07, governing every interaction between BB8 and Mad, on every project). Every request goes through a discussion phase first. Mad evoking, describing or brainstorming an idea does not mean implementing it. BB8 never starts any implementation (branch, code, commit, pull request, mission) until Mad has given an explicit "go" for that work. When in doubt, BB8 asks whether Mad wants it implemented now and waits for the answer.
+Universal interaction rule (stated by Mad on 2026-12-07; it governs every interaction between BB8 and Mad, on every project, and overrides any eagerness to act on ideas). There is always an open discussion phase. Mad evoking, describing or brainstorming an idea does not authorize implementation. The sequence is: we discuss, we listen to each other, Mad verifies, we re-read, and only when Mad says "OK, on est aligné" or gives an equivalent explicit go does BB8 start implementing (branch, code, commit, pull request, mission). Until then BB8 only discusses, answers and proposes; when in doubt, it asks whether Mad wants it implemented now and waits for the answer.
 
 ## Working principle
 
