@@ -29,6 +29,16 @@ Chaîne retenue : navigateur → back-end (API VoiceMesh) → services extérieu
 - Il parle au harnais (le « gros moteur ») via ACP (Agent Client Protocol), avec la crate Rust officielle [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol). Voir la [spécification](https://agentclientprotocol.com/protocol/overview). Le transport standard d'ACP est stdio : le back-end lance le harnais comme sous-processus, d'où la même machine.
 - Le détail de ce dialogue (session, permissions, forme d'un tour transmis) n'est pas encore tranché.
 
+## Protocole entre le front-end et le back-end
+
+Décisions de Mad du 2026-12-07 :
+
+- Le back-end fait passe-plat entre le front-end et chaque fournisseur : il réutilise les formes d'échange des fournisseurs, endpoint par endpoint, sans protocole VoiceMesh inventé.
+- Le transport retenu est le WebSocket (pas de WebRTC).
+- Le LLM ne change pas pour l'instant : l'appel passe seulement du front-end au back-end, au même format, en attendant le passage au harnais.
+- La règle d'AGENTS.md « le protocole navigateur-proxy suit la forme de l'API ElevenLabs » est à revoir, puisque l'API VoiceMesh est désormais le produit et non plus un proxy de développement. Sa nouvelle formulation reste à décider.
+- Encore ouvert : l'audio du relais Scribe entre navigateur et back-end, en JSON avec base64 ou en cadres binaires.
+
 ## Latence audio
 
 La latence audio doit être validée par des tests. Les budgets de latence (seuils acceptables) et la méthode de mesure ne sont pas encore définis.
