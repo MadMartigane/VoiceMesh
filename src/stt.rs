@@ -2,11 +2,10 @@
 //!
 //! The page opens an [`SttSession`] for the selected `SttProvider` and model,
 //! streams 16 kHz mono 16-bit PCM chunks, ends segments, and receives
-//! provider-neutral [`SttEvent`]s. One connector today: ElevenLabs Scribe
-//! (`scribe.rs`, its token from `elevenlabs.rs`).
+//! provider-neutral [`SttEvent`]s. One connector today: ElevenLabs Scribe,
+//! reached through the local pass-through backend (`scribe.rs`).
 
 use crate::config::SttProvider;
-use crate::elevenlabs;
 use crate::scribe::ScribeSession;
 
 /// Who decides the end of a segment.
@@ -48,17 +47,14 @@ impl SttSession {
     /// Opens a session for `provider` and `model_id` and reports every event to `on_event`.
     pub async fn open(
         provider: SttProvider,
-        api_key: &str,
         model_id: &str,
         strategy: CommitStrategy,
         on_event: impl Fn(SttEvent) + 'static,
     ) -> Result<Self, String> {
         match provider {
+            // No token, no key: the backend authenticates to Scribe upstream.
             SttProvider::ElevenLabs => {
-                let token = elevenlabs::fetch_single_use_token(api_key)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                ScribeSession::connect(&token, model_id, strategy, on_event).map(Self::ElevenLabs)
+                ScribeSession::connect(model_id, strategy, on_event).map(Self::ElevenLabs)
             }
         }
     }
