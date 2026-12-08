@@ -6,7 +6,7 @@ license = "MIT"
 description = "VoiceMesh: browser proof of concept of a fluid voice conversation with an LLM."
 
 [workspace]
-members = ["proxy"]
+members = ["proxy", "server"]
 
 [dependencies]
 leptos = { version = "=0.8.22", features = ["csr"] }
