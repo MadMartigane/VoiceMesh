@@ -1,0 +1,23 @@
+[package]
+name = "voicemesh-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "VoiceMesh local pass-through backend: relays provider API calls verbatim."
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws", "original-uri"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+dotenvy = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.28"
+
+[lib]
+name = "voicemesh_server"
+path = "src/lib.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
