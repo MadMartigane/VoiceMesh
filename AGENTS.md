@@ -4,29 +4,38 @@ Instructions for AI coding agents working on this repository.
 
 ## Project
 
-`VoiceMesh` is a proof of concept (POC) of a fluid voice conversation with an LLM, running entirely in the browser. The browser app is a complete conversation loop: microphone capture, ElevenLabs Scribe (speech to text) over a WebSocket, a local end-of-turn detection (Silero VAD plus Pipecat Smart Turn v3, in WebAssembly), an LLM through an OpenAI-compatible API, and the reply read aloud by the text-to-speech provider chosen in the page (ElevenLabs, or Pocket TTS running on Mad's machine), each provider behind a connector interface. The LLM triggers no real action: it is a conversational partner, not an agent. The functional source of truth is [`BRIEF.md`](BRIEF.md) (in French); the current step is [`JALON_2.md`](JALON_2.md).
+`VoiceMesh` is a proof of concept (POC) of a fluid voice conversation with an LLM, running entirely in the browser. The browser app is a complete conversation loop: microphone capture, ElevenLabs Scribe (speech to text) over a WebSocket, a local end-of-turn detection (Silero VAD plus Pipecat Smart Turn v3, in WebAssembly), an LLM through an OpenAI-compatible API, and the reply read aloud by the text-to-speech provider chosen in the page (ElevenLabs, or Pocket TTS running on Mad's machine), each provider behind a connector interface. The LLM triggers no real action: it is a conversational partner, not an agent. The functional source of truth of the POC is [`BRIEF.md`](BRIEF.md) (in French); the current step is [`JALON_2.md`](JALON_2.md). The long-term vision is [`VISION.md`](VISION.md) (in French).
 
 The stack follows `coach-tools`: Rust compiled to WebAssembly, Leptos 0.8 in client-side rendering, built with Trunk. One crate for milestone 1; split into a core crate only if it grows.
 
 ## Language
 
-- Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md`, `JALON_1.md`, `JALON_2.md` and `RULES.md` stay in French.
+- Code, comments, documentation, commit messages: English. The UI text is in French. `BRIEF.md`, `JALON_1.md`, `JALON_2.md`, `RULES.md` and `VISION.md` stay in French.
 - Talk with the user in the user's language.
 
 ## Target architecture (design principle)
 
-Stated by Mad on 2026-12-04. The long-term goal is for the whole application to live in the browser. The only exceptions are outbound calls to external APIs: the LLM, text to speech and speech to text. The target architecture has no local server process: no local TTS server, no local STT server, no local LLM. Today ElevenLabs is the TTS provider for testing, behind a swappable connector interface; that choice is temporary. Pocket TTS and the Trunk dev proxies are development conveniences, not part of the target. New work must move towards this target, never away from it.
+The source of truth for the long-term vision is [`VISION.md`](VISION.md) (in French; a first draft, to be iterated on). New work must move towards that vision, never away from it.
 
-Decisions recorded by Mad on 2026-12-04, alongside this principle:
+The long-term direction is a voice module decoupled from the agent harness, with a front-end and a back-end. The front-end handles audio capture and playback and talks only to the back-end. The back-end is the Rust app itself, running locally on the harness machine: it serves the front-end page, exposes the VoiceMesh API, and is the only component that talks to the outside world, with no exception (speech to text, text to speech, and the harness through the Agent Client Protocol, ACP). See [`VISION.md`](VISION.md).
+
+Today ElevenLabs is the TTS provider for testing, behind a swappable connector interface; that choice is temporary. Pocket TTS and the Trunk dev proxies are development conveniences, not part of the target.
+
+Decisions recorded by Mad on 2026-12-04, for the current development setup:
 
 - **Proxy hosting is out of scope for now.** Where a thin proxy is needed (for example to keep an API key out of the browser), it runs locally in development only. How a proxy would be hosted in production is explicitly out of scope and will be decided later.
-- **The browser-to-proxy protocol follows the ElevenLabs API shape.** Any protocol between the browser and a proxy reuses the ElevenLabs API's message and streaming conventions instead of inventing a custom protocol.
+- **The browser-to-proxy protocol follows the ElevenLabs API shape.** Any protocol between the browser and a proxy reuses the ElevenLabs API's message and streaming conventions instead of inventing a custom protocol. *Under revision:* [`VISION.md`](VISION.md) (section "Protocole entre le front-end et le back-end") says this rule is to be revisited, because the VoiceMesh API is now the product rather than a development proxy; its new wording is not decided yet.
+
+## Discussion before implementation
+
+Universal interaction rule (stated by Mad on 2026-12-07; it governs every interaction between BB8 and Mad, on every project, and overrides any eagerness to act on ideas). There is always an open discussion phase. Mad evoking, describing or brainstorming an idea does not authorize implementation. The sequence is: we discuss, we listen to each other, Mad verifies, we re-read, and only when Mad says "OK, on est aligné" or gives an equivalent explicit go does BB8 start implementing (branch, code, commit, pull request, mission). Until then BB8 only discusses, answers and proposes; when in doubt, it asks whether Mad wants it implemented now and waits for the answer.
 
 ## Working principle
 
-- Mad and BB8 defined the functional brief together; Mad validated it. After that validation BB8 works autonomously: it implements, tests and opens pull requests without waiting for validation between steps. Mad reviews at the pull request stage only.
+- Mad and BB8 defined the functional brief together; Mad validated it. After that validation BB8 works autonomously: it implements, tests and opens pull requests without waiting for validation between steps. Mad reviews at the pull request stage only. This autonomy starts only once implementation has been authorized by the explicit go required in "Discussion before implementation" above, which takes precedence.
 - When BB8 hits a blocking undecided point, it launches a subagent with the full context and asks it to decide. The decision and its reason are logged in `DECISIONS.md`.
 - This is a POC: there is no real risk, and mistakes are allowed and expected. Say so in the pull request when something is uncertain, and move on.
+- Do not reinvent the wheel (standing rule stated by Mad on 2026-12-07). Before building any component, always check first (1) whether an existing standard or framework already fits the need, and (2) whether existing Rust libraries (crates) already cover it. Build something custom only when neither does, and record in `DECISIONS.md` what was checked and why it did not fit.
 
 ## Branches
 

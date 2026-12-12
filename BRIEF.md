@@ -5,17 +5,24 @@ Pas encore de repo GitHub : ce brief vit dans les notes de BB8 en attendant la c
 Source : appel vocal du 3 déc. 2026 (8 h 35 – 9 h 00, heure de Paris) et recherches associées.
 
 ## Intention
+
+Cette section décrit l'intention du POC. La vision long terme est dans [`VISION.md`](VISION.md).
 - Retrouver avec Butler (et d'autres agents) une interaction vocale aussi fluide qu'un appel.
 - Cap : l'expérience utilisateur optimale ; on recule seulement là où le coût ou le matériel bloque.
 - Une chaîne naïve ASR → LLM → TTS à chaque tour est jugée trop lente.
 
 ## Architecture visée (hybride, mise de côté pour le POC : tout part directement au LLM, voir Décisions actées)
+
+Cette section décrit l'architecture visée du POC. La vision long terme est dans [`VISION.md`](VISION.md).
 - Une couche audio conversationnelle garde la conversation vivante.
 - Elle ne délègue au LLM texte que les « morceaux choisis » qui demandent un vrai travail (recherche, analyse…), en tâche de fond.
 - Retour texte minimal à l'écran : retenu, car quasi gratuit (transcription affichée, réponses lues).
 - Phase 2 (hors POC) : instructions inverses de type « souviens-toi », lecture dans une mémoire.
 
 ## Décisions actées
+
+Ces décisions décrivent le POC tel qu'il a été décidé le 3 déc. 2026. Pour la vision long terme, qui prévoit notamment un back-end seul à parler à l'extérieur, voir [`VISION.md`](VISION.md).
+
 | Sujet | Décision |
 |---|---|
 | Nom | VoiceMesh (validé par Mad) |
@@ -42,6 +49,8 @@ Vers le LLM : vérifie, trouve, compare, recherche, analyse, résume, calcule, p
 Restent côté audio : c'est quoi, dis-moi, raconte.
 
 ## Décision clés API (3 déc. 2026)
+
+Cette décision décrit le POC. La vision long terme, où seul le back-end parle à l'extérieur et porte donc les clés et les appels à Scribe et au LLM, est dans [`VISION.md`](VISION.md).
 - Les clés ElevenLabs Scribe et LLM sont saisies dans une page d'admin de l'app WASM et stockées localement dans le navigateur, chiffrées au repos.
 - ~~Mini serveur Rust local qui garde les clés et relaie les flux~~ : recommandation abandonnée.
 - Raison (Mad) : c'est un POC, un accès physique à l'appareil casse déjà la sécurité, le durcissement viendra plus tard.
