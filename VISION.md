@@ -25,7 +25,7 @@ Chaîne retenue : navigateur → back-end (API VoiceMesh) → services extérieu
 
 - C'est l'app Rust elle-même. Elle tourne en local, sur la machine du harnais, sert la page du front-end et expose l'API VoiceMesh.
 - C'est le seul interlocuteur du front-end, et le seul composant qui parle à l'extérieur, sans exception : services de transcription (Scribe) et de voix (ElevenLabs), harnais compris. Raison donnée par Mad : éviter les problèmes de CORS (ElevenLabs les accepte aujourd'hui, une future API pourrait ne pas le faire).
-- C'est un passe-plat : il ne prend aucune décision et transmet chaque tour au harnais.
+- C'est un passe-plat : il ne décide pas du contenu des tours et transmet chaque tour au harnais. Cela ne préjuge pas de la gestion du dialogue ACP (session, permissions), qui reste à trancher.
 - Il parle au harnais (le « gros moteur ») via ACP (Agent Client Protocol), avec la crate Rust officielle [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol). Voir la [spécification](https://agentclientprotocol.com/protocol/overview). Le transport standard d'ACP est stdio : le back-end lance le harnais comme sous-processus, d'où la même machine.
 - Le détail de ce dialogue (session, permissions, forme d'un tour transmis) n'est pas encore tranché.
 
@@ -37,7 +37,7 @@ Décisions de Mad du 2026-12-07 :
 - Le transport retenu est le WebSocket (pas de WebRTC).
 - Le LLM ne change pas pour l'instant : l'appel passe seulement du front-end au back-end, au même format, en attendant le passage au harnais.
 - La règle d'AGENTS.md « le protocole navigateur-proxy suit la forme de l'API ElevenLabs » est à revoir, puisque l'API VoiceMesh est désormais le produit et non plus un proxy de développement. Sa nouvelle formulation reste à décider.
-- Encore ouvert : l'audio du relais Scribe entre navigateur et back-end, en JSON avec base64 ou en cadres binaires.
+- Encore ouvert : l'audio du relais Scribe entre navigateur et back-end, en JSON avec base64 ou en cadres binaires. Point de départ existant : aujourd'hui, la page envoie déjà l'audio à Scribe en messages JSON `input_audio_chunk` avec l'audio PCM en base64 (`src/scribe.rs`) ; le worklet PCM (`pcm-worklet.js`) ne poste des blocs float qu'au thread principal du navigateur, il ne parle pas au réseau.
 
 ## Latence audio
 
